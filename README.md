@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://apps.apple.com/app/id6837805166"><img src="https://img.shields.io/badge/App%20Store-IP%20Browser-0D96F6?logo=apple&logoColor=white" alt="Download on the App Store"></a>
   <a href="../../actions/workflows/ci.yml"><img src="../../actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/iOS-18.4%2B-black?logo=apple" alt="iOS 18.4+">
   <img src="https://img.shields.io/badge/Swift-5-F05138?logo=swift&logoColor=white" alt="Swift 5">
@@ -75,8 +76,8 @@ from then on every page it opens leaves from that server's address — or does n
 
 ## Quick start
 
-1. **Get the app.** It is not in the App Store yet: today it is built from source on a Mac with Xcode
-   ([how](#build-from-source)) and installed on your own iPhone. App Store: coming soon.
+1. **Get the app.** Install [IP Browser on the App Store](https://apps.apple.com/app/id6837805166) (iOS 18.4+),
+   or build from source on a Mac with Xcode ([how](#build-from-source)).
 2. **Have a key? You are done.** Someone running an IP Browser server can give you a key or a QR code:
    *Servers → Add by key or QR*. No server of your own needed.
 3. **Or get a server.** Any VPS with Ubuntu 22.04/24.04 or Debian 12/13, one public IPv4, 1 GB RAM — usually 3–6 $ a month.

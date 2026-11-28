@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.1 — private test build 30 (public release held)
+## 1.0.1 — 2026-11-23 (App Store build 30)
 
 - Copy a profile from its context menu to create an independent browser on the same server. Cookies, website storage,
   tabs, favorites and history stay separate, including after restart. Copies do not inherit server administration keys.

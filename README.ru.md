@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://apps.apple.com/app/id6837805166"><img src="https://img.shields.io/badge/App%20Store-IP%20Browser-0D96F6?logo=apple&logoColor=white" alt="Скачать в App Store"></a>
   <a href="../../actions/workflows/ci.yml"><img src="../../actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/iOS-18.4%2B-black?logo=apple" alt="iOS 18.4+">
   <img src="https://img.shields.io/badge/Swift-5-F05138?logo=swift&logoColor=white" alt="Swift 5">
@@ -75,8 +76,8 @@ IP Browser — такой браузер. Вы даёте ему сервер (�
 
 ## Быстрый старт
 
-1. **Поставьте приложение.** В App Store его пока нет: сегодня оно собирается из исходников на Mac с Xcode
-   ([как](#сборка-из-исходников)) и ставится на свой iPhone. App Store — скоро.
+1. **Поставьте приложение.** Установите [IP Browser из App Store](https://apps.apple.com/app/id6837805166) (iOS 18.4+)
+   или соберите из исходников на Mac с Xcode ([как](#сборка-из-исходников)).
 2. **Есть ключ — уже всё.** Тот, у кого есть сервер IP Browser, может дать вам ключ или QR-код:
    *Серверы → Добавить по ключу или QR*. Свой сервер не нужен.
 3. **Или возьмите сервер.** Любой VPS с Ubuntu 22.04/24.04 или Debian 12/13, одним публичным IPv4 и 1 ГБ памяти — обычно
