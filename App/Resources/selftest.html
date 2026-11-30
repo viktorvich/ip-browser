@@ -1,10 +1,18 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>IP Browser · self-test</title>
+<title>IPSurf · self-test</title>
 <style>
- body{font:15px -apple-system,system-ui;margin:16px;color:#111;background:#fff}
- @media (prefers-color-scheme:dark){body{color:#eee;background:#111}}
- h1{font-size:20px;margin:0 0 8px} .ok{color:#0a7d5a} .bad{color:#c62828} .row{margin:6px 0}
+ body{font:15px/1.4 -apple-system,system-ui;margin:16px;color:#111;background:#fff}
+ a{color:#0066cc}
+ h1{font-size:20px;margin:0 0 8px} h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.65;margin:16px 0 6px}
+ .ok{color:#0a7d5a} .bad{color:#c62828} .open{color:#c77700} .row{margin:6px 0}
+ .prog{height:3px;border-radius:2px;background:rgba(128,128,128,.25);overflow:hidden;margin:10px 0 6px}
+ .prog>i{display:block;height:100%;width:0;background:#0a84ff;transition:width .25s linear}
+ @media (prefers-color-scheme:dark){
+  body{color:#f2f2f7;background:#111}
+  a{color:#5ac8fa}
+  .ok{color:#32d74b} .bad{color:#ff453a} .open{color:#ffd60a}
+ }
  pre{white-space:pre-wrap;font:12px ui-monospace,monospace;opacity:.8}
  iframe{display:none}
 </style></head>
@@ -17,14 +25,24 @@
 // the STUN attempts (they must NOT happen) and the exit-address fetch (through the tunnel).
 const FACTS = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
 const R = window.__selftest = {contexts: {}, candidates: [], errors: [], done: false, facts: FACTS};
-// The page speaks the app's language (FACTS.lang), Russian or English.
 const EN = FACTS.lang === 'en';
 const T = (ru, en) => EN ? en : ru;
 document.documentElement.lang = EN ? 'en' : 'ru';
 document.getElementById('title').textContent = T('Проверка утечек', 'Leak test');
 document.getElementById('more').textContent = T('Подробности для специалиста', 'Details for a specialist');
-document.getElementById('summary').textContent = T('Проверяем WebRTC, WebTransport, ключи доступа, часы, геопозицию и адрес выхода…',
-  'Checking WebRTC, WebTransport, passkeys, the clock, location and the exit address…');
+const WAIT_MS = 8000, startedAt = Date.now();
+function renderProgress() {
+  if (R.done) return;
+  const elapsed = Math.min(WAIT_MS, Date.now() - startedAt);
+  const left = Math.max(1, Math.ceil((WAIT_MS - elapsed) / 1000));
+  const pct = Math.min(98, Math.round((elapsed / WAIT_MS) * 100));
+  document.getElementById('summary').innerHTML =
+    '<div class="row">' + T('Проверяем WebRTC, WebTransport, ключи доступа, часы, геопозицию и адрес выхода… ',
+      'Checking WebRTC, WebTransport, passkeys, the clock, location and the exit address… ') + '(' + left + T(' с', ' s') + ')</div>'
+    + '<div class="prog"><i style="width:' + pct + '%"></i></div>';
+}
+renderProgress();
+const progressTimer = setInterval(renderProgress, 250);
 const STUN = [{urls: 'stun:stun.l.google.com:19302'}, {urls: 'stun:stun.cloudflare.com:3478'}];
 function clock(w) { try { return {z: new w.Intl.DateTimeFormat().resolvedOptions().timeZone, o: new w.Date().getTimezoneOffset(), h: new w.Date(Date.UTC(2026, 0, 15, 12)).getHours()}; } catch (e) { return {z: 'error ' + e}; } }
 function probe(w) { return Object.assign({rtc: typeof w.RTCPeerConnection, wrtc: typeof w.webkitRTCPeerConnection, wt: typeof w.WebTransport, pkc: typeof w.PublicKeyCredential}, clock(w)); }
@@ -54,7 +72,6 @@ R.contexts.main = probe(window); gather(window.RTCPeerConnection, 'main');
 try { const w = window.frames[0]; R.contexts.staticFrame = probe(w); gather(w.RTCPeerConnection, 'staticFrame'); } catch (e) { R.errors.push('staticFrame ' + e); }
 try { const f = document.createElement('iframe'); document.body.appendChild(f); R.contexts.dynamicFrame = probe(f.contentWindow); gather(f.contentWindow.RTCPeerConnection, 'dynamicFrame'); } catch (e) { R.errors.push('dynamicFrame ' + e); }
 try {
-  // Insert with ANOTHER realm's untouched appendChild, then reach it by index.
   const realm = window.frames[0];
   const f = document.createElement('iframe');
   realm.Node.prototype.appendChild.call(document.body, f);
@@ -69,67 +86,113 @@ try {
   const w = new Worker(URL.createObjectURL(new Blob(['postMessage({wt: typeof WebTransport, z: new Intl.DateTimeFormat().resolvedOptions().timeZone, o: new Date().getTimezoneOffset(), h: new Date(Date.UTC(2026, 0, 15, 12)).getHours()})'], {type: 'text/javascript'})));
   w.onmessage = e => { R.contexts.worker = e.data; w.terminate(); };
 } catch (e) { R.errors.push('worker ' + e); }
-// The clock pages see: the server's zone (or the phone's, if chosen in Settings), the same in every context.
 const ZONE = FACTS.zone || FACTS.phone || null;
 function offsetOf(zone, t) {
   try { const n = new Intl.DateTimeFormat('en-US', {timeZone: zone, timeZoneName: 'longOffset'}).formatToParts(t).find(p => p.type === 'timeZoneName').value;
     const m = /GMT(?:([+-])(\d\d):(\d\d))?/.exec(n); return m && m[1] ? -(m[1] === '-' ? -1 : 1) * (+m[2] * 60 + +m[3]) : 0; } catch (e) { return null; }
 }
 R.clock = {expected: ZONE, offset: ZONE ? offsetOf(ZONE, Date.now()) : null, text: String(new Date()), ua: navigator.userAgent};
-// Location: WebKit asks iOS, and IP Browser never asks for location, so a page gets «denied».
 R.geo = 'pending';
 try { navigator.geolocation.getCurrentPosition(() => { R.geo = 'allowed'; }, e => { R.geo = 'denied:' + e.code; }, {timeout: 5000, maximumAge: 0}); } catch (e) { R.geo = 'absent'; }
-// Profiles are separate browsers: this page's own storage must only ever have seen this profile.
 let storedProfile = null, storageOk = true;
 try { storedProfile = localStorage.getItem('ipb-profile'); if (!storedProfile && FACTS.profile) localStorage.setItem('ipb-profile', FACTS.profile); } catch (e) { storageOk = false; R.errors.push('storage ' + e); }
 R.profile = {now: FACTS.profile || null, stored: storedProfile};
-fetch('https://api.ipify.org/?format=json', {cache: 'no-store'}).then(r => r.json()).then(j => { R.exit = j.ip; }).catch(e => R.errors.push('exit ' + e));
+fetch('https://api.ipify.org/?format=json', {cache: 'no-store'})
+  .then(response => {
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    return response.json();
+  })
+  .then(result => {
+    const parts = typeof result?.ip === 'string' ? result.ip.split('.') : [];
+    if (parts.length !== 4 || !parts.every(part => /^\d{1,3}$/.test(part) && +part <= 255 && String(+part) === part)) {
+      throw new Error('Invalid IPv4 address');
+    }
+    R.exit = result.ip;
+  })
+  .catch(error => R.errors.push('exit ' + error));
 setTimeout(() => {
+  const CORE_CONTEXTS = ['main', 'staticFrame', 'dynamicFrame', 'crossRealm', 'srcdoc', 'sandboxed', 'worker'];
+  const EXTRA_CONTEXTS = ['blobURL'];
   const ctx = Object.entries(R.contexts);
-  // WebTransport left in a worker is harmless only where WebKit refuses it through a proxy (iOS 27+, proven).
+  const measuredContexts = Object.keys(R.contexts);
+  const missingCore = CORE_CONTEXTS.filter(k => !R.contexts[k]);
+  const missingExtra = EXTRA_CONTEXTS.filter(k => !R.contexts[k]);
   const wtSafe = FACTS.wtProxySafe === '1';
   const exposed = ctx.filter(([k, v]) => v.rtc === 'function' || v.wrtc === 'function' || (v.wt === 'function' && !wtSafe) || v.pkc === 'function').map(([k]) => k);
   const leaks = R.candidates.filter(c => / typ (srflx|relay|prflx) /.test(c));
   const noon = ZONE ? new Date(Date.UTC(2026, 0, 15, 12) - offsetOf(ZONE, Date.UTC(2026, 0, 15, 12)) * 60000).getUTCHours() : null;
   const offClock = ZONE ? ctx.filter(([k, v]) => v.z !== undefined && (v.z !== ZONE || v.o !== R.clock.offset || v.h !== noon)).map(([k]) => k) : [];
-  // Location: «denied» or no API = closed; still waiting after 8 s = not measured (said so).
   const geo = R.geo === 'allowed' ? 'bad' : (R.geo === 'pending' ? 'open' : 'ok');
   const safari = / Version\/\d+[.\d]* Mobile\/\w+ Safari\//.test(navigator.userAgent);
-  // Site data: measured only if this page could use its storage.
   const ownData = !FACTS.profile ? null : (!storageOk ? 'unknown' : (!storedProfile || storedProfile === FACTS.profile ? 'ok' : 'bad'));
-  // The address the site saw must be the profile's own exit, not just any answer.
   const expected = FACTS.exit || null;
   const exitState = !R.exit ? 'none' : (!expected || R.exit === expected ? 'ok' : 'bad');
-  R.verdict = {exposed, leaks: leaks.length, candidates: R.candidates.length, contexts: ctx.length, dnsPrefetchRuleInstalled: FACTS.dnsGuard === '1', exit: R.exit || null, expected, exitState, offClock, geo: R.geo, safari, ownData};
-  const clean = exposed.length === 0 && R.candidates.length === 0 && exitState !== 'bad' && FACTS.dnsGuard === '1';
-  const ok = t => '<div class="ok row">✓ ' + t + '</div>', bad = t => '<div class="bad row">✗ ' + t + '</div>',
-        open = t => '<div class="row" style="color:#c77700">? ' + t + '</div>', row = t => '<div class="row">' + t + '</div>';
-  const verdict = !clean ? bad(exitState === 'bad' ? T('Сайт увидел не адрес сервера', 'The site saw an address that is not the server\'s') : T('Найдены открытые пути', 'Open paths found'))
-    : exitState === 'ok' ? ok(T('Локальная проверка пройдена', 'Local checks passed'))
-    : open(T('Сервер сейчас не отвечает — адрес выхода не подтверждён.',
-             'The server does not answer now; the exit address is not confirmed.'));
-  document.getElementById('summary').innerHTML = verdict
-    + row(T('Адрес выхода: ', 'Exit address: ') + '<b>' + (R.exit || '—') + '</b>'
-        + (exitState === 'ok' && expected ? T(' — адрес сервера профиля', ' — the profile\'s server') : '')
-        + (exitState === 'bad' ? T(', ожидался ', ', expected ') + expected : ''))
-    + (ZONE ? (offClock.length ? bad(T('Часы различаются в: ', 'The clock differs in: ') + offClock.join(', '))
-        : ok(T('Часы для сайтов: ', 'Clock for websites: ') + ZONE + (FACTS.zone ? T(' — как у сервера', ' — the server\'s') : T(' — как на телефоне', ' — the phone\'s'))
-             + T(', одинаково во всех проверенных окружениях', ', the same in every context checked'))) : '')
-    + (geo === 'ok' ? ok(T('Геопозиция закрыта', 'Location is closed')) : geo === 'bad' ? bad(T('Сайт получил геопозицию', 'The site got the location'))
-        : open(T('Геопозиция: ответа нет за 8 с — не измерено', 'Location: no answer within 8 s — not measured')))
-    + (safari ? ok(T('Для сайтов это Safari на iPhone', 'Websites see Safari on iPhone')) : bad(T('Сайты видят встроенный браузер, а не Safari', 'Websites see an embedded browser, not Safari')))
-    + (ownData === 'ok' ? ok(T('Данные сайтов — только профиля «', 'Site data belongs to profile «') + (FACTS.pname || '') + T('», другие профили их не видят', '» only; other profiles do not see it'))
-        : ownData === 'bad' ? bad(T('Данные сайтов смешаны с другим профилем', 'Site data is mixed with another profile'))
-        : ownData === 'unknown' ? open(T('Данные сайтов: хранилище страницы недоступно — не измерено', 'Site data: the page storage is unavailable — not measured')) : '')
-    + row(T('Проверено окружений: ', 'Contexts checked: ') + ctx.length + T('; WebRTC-кандидатов: ', '; WebRTC candidates: ') + R.candidates.length)
-    + (FACTS.dnsGuard === '1' ? ok(T('Блокировка DNS-prefetch включена в WebKit', 'WebKit DNS-prefetch blocking is enabled'))
-        : bad(T('Блокировка DNS-prefetch не включена', 'DNS-prefetch blocking is not enabled')))
-    + row(T('DNS проверяется отдельно на внешнем сайте: ', 'Check DNS separately on an external site: ')
-        + '<a href="https://leaks.psylo.app">' + T('Проверить DNS', 'Check DNS') + '</a>')
-    + row('iOS ' + (FACTS.ios || '?') + (FACTS.strict === '1' ? T(' · строгий режим', ' · strict mode') : '') + (wtSafe ? T(' · WebTransport мимо сервера не уходит', ' · WebTransport cannot go past the server') : ''))
-    + (exposed.length ? bad(T('Доступно в: ', 'Available in: ') + exposed.join(', ')) : '');
+  R.verdict = {
+    exposed, leaks: leaks.length, candidates: R.candidates.length, contexts: ctx.length,
+    measuredContexts, missingCore, missingExtra,
+    dnsPrefetchRuleInstalled: FACTS.dnsGuard === '1', exit: R.exit || null, expected, exitState,
+    offClock, geo: R.geo, safari, ownData
+  };
+  const failed = exposed.length > 0 || R.candidates.length > 0 || exitState === 'bad' || FACTS.dnsGuard !== '1' || offClock.length > 0 || geo === 'bad' || ownData === 'bad';
+  const incomplete = missingCore.length > 0 || exitState !== 'ok' || geo === 'open';
+  const ok = t => '<div class="ok row">✓ ' + t + '</div>',
+        bad = t => '<div class="bad row">✗ ' + t + '</div>',
+        open = t => '<div class="open row">? ' + t + '</div>',
+        row = t => '<div class="row">' + t + '</div>',
+        sec = t => '<h2>' + t + '</h2>';
+  const verdict = failed
+    ? bad(exitState === 'bad' ? T('Сайт увидел не адрес сервера', 'The site saw an address that is not the server\'s')
+        : T('Найдены отклонения в локальной проверке', 'Local check found issues'))
+    : incomplete
+      ? open(exitState !== 'ok'
+          ? T('Эта страница не смогла подтвердить адрес выхода', 'This page could not confirm the exit address')
+          : T('Локальная проверка выполнена не полностью', 'Local check is incomplete'))
+      : ok(T('Локальные измерения пройдены', 'Local measurements passed'));
+
+  const measuredHtml = sec(T('Измерено локально', 'Measured locally'))
+    + (exitState === 'ok'
+        ? ok(T('Адрес выхода: ', 'Exit address: ') + '<b>' + R.exit + '</b>' + (expected ? T(' (совпадает с сервером профиля)', ' (matches profile server)') : ''))
+        : exitState === 'bad'
+          ? bad(T('Адрес выхода: ', 'Exit address: ') + '<b>' + R.exit + '</b>' + T(', ожидался ', ', expected ') + expected)
+          : open(T('Адрес выхода: api.ipify.org не вернул пригодный адрес', 'Exit address: api.ipify.org did not return a usable address')))
+    + (exposed.length === 0 && R.candidates.length === 0 && missingCore.length === 0
+        ? ok(T('WebRTC / WebTransport / Passkeys закрыты в ', 'WebRTC / WebTransport / Passkeys closed across ') + ctx.length + T(' окружениях; ICE-кандидатов: 0', ' contexts; ICE candidates: 0'))
+        : exposed.length > 0 || R.candidates.length > 0
+          ? bad(T('Обнаружены API/кандидаты: ', 'Exposed APIs/candidates: ') + (exposed.join(', ') || 'ICE ' + R.candidates.length))
+          : open(T('Проверены не все обязательные окружения (нет ответа: ', 'Not all required contexts answered (missing: ') + missingCore.join(', ') + ')'))
+    + (ZONE
+        ? (offClock.length ? bad(T('Часы различаются в: ', 'Clock differs in: ') + offClock.join(', '))
+            : ok(T('Часы страницы: ', 'Page clock: ') + ZONE + (FACTS.zone ? T(' (пояс сервера)', ' (server zone)') : T(' (пояс телефона)', ' (phone zone)'))))
+        : open(T('Часы: ожидаемый пояс не задан', 'Clock: expected zone not set')))
+    + (geo === 'ok' ? ok(T('Геопозиция: отказано (', 'Geolocation: denied (') + R.geo + ')')
+        : geo === 'bad' ? bad(T('Сайт получил геопозицию', 'Site received geolocation'))
+        : open(T('Геопозиция: нет ответа за 8 с — не измерено', 'Geolocation: no answer in 8 s — not measured')))
+    + (safari ? ok(T('User-Agent: формат Safari на iPhone', 'User-Agent: iPhone Safari format'))
+        : bad(T('User-Agent не соответствует Safari', 'User-Agent does not match Safari')))
+    + (ownData === 'ok' ? ok(T('localStorage этого профиля «', 'This profile\'s localStorage «') + (FACTS.pname || '') + T('» не содержит метки другого профиля', '» contains no other profile\'s tag'))
+        : ownData === 'bad' ? bad(T('localStorage содержит метку другого профиля', 'localStorage contains another profile\'s tag'))
+        : ownData === 'unknown' ? open(T('localStorage недоступен — не измерено', 'localStorage unavailable — not measured')) : '');
+
+  const rulesHtml = sec(T('Правила и режим (не сетевой захват)', 'Rules and mode enabled (not packet capture)'))
+    + (FACTS.dnsGuard === '1'
+        ? ok(T('Правило WebKit для блокировки DNS-prefetch/ping установлено', 'WebKit DNS-prefetch/ping blocking rule is installed'))
+        : bad(T('Правило блокировки DNS-prefetch не установлено', 'DNS-prefetch blocking rule is not installed')))
+    + row('iOS ' + (FACTS.ios || '?')
+        + (FACTS.strict === '1' ? T(' · включён строгий режим (Lockdown)', ' · strict mode (Lockdown) enabled') : '')
+        + (wtSafe ? T(' · WebTransport прокси-изолирован по версии ОС (iOS 27+)', ' · WebTransport proxy-isolated by OS assumption (iOS 27+)') : ''))
+    + row(T('data:-iframe заблокирован политикой навигации: ', 'data: subframe blocked by navigation policy: ') + (R.contexts.dataURL ? T('нет (выполнился)', 'no (executed)') : T('да', 'yes')));
+
+  const notMeasuredHtml = sec(T('Не измеряется этой страницей', 'Not measured by this page'))
+    + open(T('Внешний маршрут DNS — проверьте отдельно: ', 'External DNS path — check separately: ')
+        + '<a href="https://leaks.psylo.app">' + T('leaks.psylo.app', 'leaks.psylo.app') + '</a>')
+    + row(T('Сетевой захват пакетов, внешние скрипт-воркеры и Service Worker (видят часовой пояс телефона), а также независимость второго профиля требуют отдельной проверки.',
+            'Packet-level network capture, external-script/service workers (which see the phone time zone), and cross-profile isolation require separate checks.'))
+    + (missingExtra.length ? row(T('Дополнительные контексты без ответа: ', 'Optional contexts with no answer: ') + missingExtra.join(', ')) : '');
+
+  clearInterval(progressTimer);
+  document.getElementById('summary').innerHTML = verdict + measuredHtml + rulesHtml + notMeasuredHtml;
   document.getElementById('detail').textContent = JSON.stringify(R, null, 1);
   R.done = true;
-}, 8000);
+}, WAIT_MS);
 </script>
 </body></html>

@@ -1,13 +1,13 @@
-IP Browser is a web browser (WKWebView) that loads its pages from a server the user owns, so websites see that server's IP address. It does not use a Network Extension and does not change the device's network for other apps.
+IPSurf is an iPhone web browser that opens sites through a server the user owns. It routes the pages inside the app. Other apps keep their own network routes.
 
-To test:
-1. Scan the attached QR code with the iPhone Camera (it opens IP Browser with the key), or in the app tap «I have a key or QR» and paste the key below, then Add.
-2. When the address is verified, the start page shows «Sites see only <address>». Open any site.
-3. Settings → Leak test shows the address and time zone websites see.
+Test the browser:
+1. Open IPSurf and tap “I have a key or QR” on the start screen. If a profile is already open, tap its name, choose “Profiles and servers”, then tap “Add by key or QR”.
+2. Paste the test key below and tap Add. The verified profile shows “Sites see only” with its exit address. Open a website, then scroll down and back up to see the bottom bar compact and expand.
+3. From the bottom menu open Settings, then Leak test. The test checks the address and time zone visible to a website.
 
-Access key of a test server run by the developer for App Review (revoked after review):
+Temporary access key for the developer’s dedicated App Review server:
 <REVIEW KEY>
 
-«Install on my server» needs a fresh VPS with a root password: it connects over SSH, installs open-source server software (listed in the app under «What will be installed?») and keeps no password.
+The “Install on my server” screen is a separate way to configure a fresh VPS over SSH. The software it installs is listed under “What will be installed?”. The app discards the installation password.
 
-No accounts, analytics or backend of our own. Connections to the user's server use standard TLS 1.3 / QUIC. On IPv6-only (NAT64) networks the app reaches the server through the address iOS synthesizes.
+The app has no sign-in, advertising, or analytics. Connections to the user’s server use standard TLS 1.3 and QUIC.

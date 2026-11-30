@@ -9,16 +9,61 @@ final class ProfileSession {
     var configuration: WKWebViewConfiguration
     let library: BrowserLibrary
     var tabs: [WKWebView] = []
+    var navigations: [ObjectIdentifier: TabNavigation] = [:]
     var appliedZone: String?
     init(profile: UUID, configuration: WKWebViewConfiguration, library: BrowserLibrary) {
         self.profile = profile
         self.configuration = configuration
         self.library = library
     }
+
+    func navigation(for page: WKWebView) -> TabNavigation? {
+        guard tabs.contains(page) else { return nil }
+        let id = ObjectIdentifier(page)
+        if let existing = navigations[id] { return existing }
+        let state = TabNavigation()
+        navigations[id] = state
+        return state
+    }
 }
 
 /// Profiles: each server is a separate browser with its own website store, tabs and library.
 extension BrowserController {
+    func profileMenuItems() -> [UIMenuElement] {
+        let store = ProfileStore.shared
+        var groups: [UIMenuElement] = []
+        if !store.profiles.isEmpty {
+            let choices = store.profiles.map { profile in
+                let title = profile.flag.map { "\($0) \(profile.title)" } ?? profile.title
+                return UIAction(title: title, state: profile.id == store.activeID ? .on : .off) {
+                    [weak self] _ in
+                    guard let self else { return }
+                    if profile.id == self.session?.profile {
+                        self.showConnection()
+                    } else {
+                        self.switchProfile(to: profile.id)
+                    }
+                }
+            }
+            groups.append(UIMenu(title: L("profiles.switch"), options: .displayInline, children: choices))
+        }
+        groups.append(
+            UIMenu(
+                options: .displayInline,
+                children: [
+                    UIAction(title: L("servers.install"), image: UIImage(systemName: "server.rack")) {
+                        [weak self] _ in self?.presentInstall()
+                    },
+                    UIAction(title: L("servers.import"), image: UIImage(systemName: "qrcode.viewfinder")) {
+                        [weak self] _ in self?.presentImport()
+                    },
+                    UIAction(title: L("profiles.manage"), image: UIImage(systemName: "slider.horizontal.3")) {
+                        [weak self] _ in self?.showServers()
+                    },
+                ]))
+        return groups
+    }
+
     /// Switch the whole browser to a profile: the old profile's pages close (their tabs are
     /// kept for later), the gate closes, the new profile's own website store, tabs, library
     /// and clock come up, and its server's tunnel starts. Nothing of one profile is ever
@@ -75,6 +120,7 @@ extension BrowserController {
         session = s
         s.appliedZone = Region.shared.zone(for: p.exitIPv4)
         if shieldOn { Shield.install(into: c.userContentController, zone: s.appliedZone) }
+        PageScrollObserver.install(in: c.userContentController, owner: self)
         c.userContentController.add(rules)
         startHost.rootView = StartPageView(model: startModel, library: s.library)
         // The tabs this profile had: each loads its address when it is shown.
@@ -100,6 +146,9 @@ extension BrowserController {
 
     func closeSession() {
         guard let s = session else { return }
+        stopObservingPage()
+        uploads.cancel(sessionID: s.profile)
+        cancelDownloads(for: s.profile)
         saveTabs()
         if presentedViewController != nil { dismiss(animated: false) }
         for w in s.tabs {
@@ -115,18 +164,77 @@ extension BrowserController {
         session = nil
     }
 
+    func cancelDownloads(for profileID: UUID) {
+        let active = downloads.filter { $0.value.sessionID == profileID }
+        for (dl, entry) in active {
+            downloads.removeValue(forKey: dl)
+            downloadSessions.removeValue(forKey: ObjectIdentifier(dl))
+            dl.cancel()
+            try? FileManager.default.removeItem(at: entry.directory)
+        }
+        for entry in completedDownloads where entry.sessionID == profileID {
+            try? FileManager.default.removeItem(at: entry.directory)
+        }
+        completedDownloads.removeAll { $0.sessionID == profileID }
+        if completedDownloads.isEmpty {
+            shareRetry?.cancel()
+            shareRetry = nil
+        }
+        downloadSessions = downloadSessions.filter { $0.value != profileID }
+    }
+
+    private static let pendingRemovalsKey = "pendingStoreRemovals"
+
+    private func recordPendingStoreRemoval(_ id: UUID) {
+        var list = UserDefaults.standard.stringArray(forKey: Self.pendingRemovalsKey) ?? []
+        if !list.contains(id.uuidString) {
+            list.append(id.uuidString)
+            UserDefaults.standard.set(list, forKey: Self.pendingRemovalsKey)
+        }
+    }
+
+    private func markStoreRemoved(_ id: UUID) {
+        var list = UserDefaults.standard.stringArray(forKey: Self.pendingRemovalsKey) ?? []
+        list.removeAll { $0 == id.uuidString }
+        UserDefaults.standard.set(list, forKey: Self.pendingRemovalsKey)
+    }
+
+    /// Retry any website store removals that failed previously (e.g. while a WebContent process was still exiting).
+    func purgePendingStores() {
+        let activeIDs = Set(ProfileStore.shared.profiles.map(\.dataStoreID))
+        let pending = (UserDefaults.standard.stringArray(forKey: Self.pendingRemovalsKey) ?? [])
+            .compactMap(UUID.init)
+            .filter { !activeIDs.contains($0) }
+        for id in pending {
+            WKWebsiteDataStore.remove(forIdentifier: id) { [weak self] error in
+                DispatchQueue.main.async {
+                    if let error {
+                        Self.log.notice("IPB store purge retry failed: \(error.localizedDescription, privacy: .public)")
+                    } else {
+                        self?.markStoreRemoved(id)
+                    }
+                }
+            }
+        }
+    }
+
     /// A removed profile: its pages, website data, tabs, favourites and history go.
     func forget(_ gone: ServerProfile) {
         let wasCurrent = session?.profile == gone.id
         if wasCurrent { closeSession() }
         BrowserLibrary.forget(gone.id)
-        let store =
-            Self.stores.removeValue(forKey: gone.dataStoreID) ?? WKWebsiteDataStore(forIdentifier: gone.dataStoreID)
-        store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {
+        let storeID = gone.dataStoreID
+        recordPendingStoreRemoval(storeID)
+        let store = Self.stores.removeValue(forKey: storeID) ?? WKWebsiteDataStore(forIdentifier: storeID)
+        store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                WKWebsiteDataStore.remove(forIdentifier: gone.dataStoreID) { error in
-                    if let error {
-                        Self.log.notice("IPB store remove: \(error.localizedDescription, privacy: .public)")
+                WKWebsiteDataStore.remove(forIdentifier: storeID) { error in
+                    DispatchQueue.main.async {
+                        if let error {
+                            Self.log.notice("IPB store remove: \(error.localizedDescription, privacy: .public)")
+                        } else {
+                            self?.markStoreRemoved(storeID)
+                        }
                     }
                 }
             }
@@ -134,26 +242,35 @@ extension BrowserController {
         if wasCurrent || session == nil {
             switchProfile(to: ProfileStore.shared.active?.id, force: true)
         } else {
-            refreshBar()
+            updateChromeMetadata()
         }
     }
 
     /// The active profile's website data only; other profiles keep theirs.
+    /// Scoped to the initiating session so switching profiles during async cleanup never resets another profile's tabs.
     func clearData() {
-        configuration?.websiteDataStore.removeData(
+        guard let targetSession = session else { return }
+        uploads.cancel(sessionID: targetSession.profile)
+        cancelDownloads(for: targetSession.profile)
+        let targetStore = targetSession.configuration.websiteDataStore
+        let targetConfig = targetSession.configuration
+        targetStore.removeData(
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast
         ) { [weak self] in
-            guard let self, let c = self.configuration else { return }
-            for w in self.tabs {
-                w.stopLoading()
-                w.removeFromSuperview()
+            DispatchQueue.main.async {
+                guard let self, self.session === targetSession else { return }
+                for w in targetSession.tabs {
+                    w.stopLoading()
+                    w.removeFromSuperview()
+                }
+                targetSession.tabs = []
+                targetSession.navigations.removeAll()
+                self.restoring.removeAll()
+                let w = self.makeWebView(targetConfig)
+                targetSession.tabs = [w]
+                self.switchTo(w)
+                self.saveTabs()
             }
-            self.tabs = []
-            self.restoring.removeAll()
-            let w = self.makeWebView(c)
-            self.tabs = [w]
-            self.switchTo(w)
-            self.saveTabs()
         }
     }
 
@@ -174,9 +291,12 @@ extension BrowserController {
             w.stopLoading()
             w.removeFromSuperview()
         }
+        session?.navigations.removeAll()
         tabs = urls.map { _ in makeWebView(c) }
         for (w, u) in zip(tabs, urls) {
-            if let u, ["http", "https"].contains(u.scheme ?? "") { w.load(URLRequest(url: u)) }
+            if let u, ["http", "https"].contains(u.scheme ?? "") {
+                performNavigation(in: w) { w.load(URLRequest(url: u)) }
+            }
         }
         switchTo(tabs[min(selected, tabs.count - 1)])
     }

@@ -35,9 +35,12 @@ done
 
 ETC=/etc/ip-browser; LIB=/usr/local/lib/ip-browser; SITE=/var/lib/ip-browser/site
 MANAGE=/usr/local/sbin/ip-browser-manage; SUDOERS=/etc/sudoers.d/ip-browser
+LOCK=/run/ip-browser-manage.lock
 HY_VER=v2.14.0; XRAY_VER=v26.11.9; CADDY_VER=2.11.9
 HOP_RANGE=20000-29999
 TOTAL=9
+WEB_PORTS_BUSY=0
+IS_FRESH=0
 step()   { echo "@@step $1 $TOTAL $2"; [ -t 1 ] || true; }
 # fail <code> <detail>: the app shows its own words for <code>; a person at a console reads the detail.
 fail()   { local code=$1; shift; echo "@@error $code $*"; echo "ERROR [$code]: $*" >&2; exit 1; }
@@ -46,8 +49,15 @@ result() { echo "@@result $1"; }
 rand()   { head -c 64 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-"$1"; }
 jstr()   { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
 valid_name() { printf '%s' "$1" | grep -Eq '^[a-z0-9][a-z0-9-]{0,31}$'; }
+unit_pid() { systemctl show -p MainPID --value "$1" 2>/dev/null | grep -E '^[1-9][0-9]*$' || true; }
 
 [ "$(id -u)" = 0 ] || fail not_root "run as root or through sudo"
+
+acquire_lock() {
+  mkdir -p /run
+  exec 9>"$LOCK"
+  flock "$1" -w 60 9 || fail busy "another ip-browser operation is already running"
+}
 
 arch() {
   case "$(uname -m)" in
@@ -106,8 +116,6 @@ install_packages() {
     [ $waited -ge 600 ] && fail apt_busy "dpkg is locked for 10 minutes by another installer"
     sleep 5; waited=$((waited + 5))
   done
-  # An interrupted dpkg run (a reboot during the image's own first updates) is repaired,
-  # and apt is retried once, instead of stopping a person who has a perfectly good server.
   repair_dpkg
   local out
   for _ in 1 2; do
@@ -120,14 +128,29 @@ install_packages() {
   done
   [ -z "$out" ] || fail apt "$(printf '%s' "$out" | grep -E '^(E|W):' | tail -2 | tr '\n' ' ')"
   curl -fsS --max-time 15 -o /dev/null https://github.com 2>/dev/null || fail no_internet "the server cannot open https://github.com"
-  # UDP 443 must be ours; TCP 443/80 only matter for the XHTTP website front.
-  local udp; udp=$(ss -Hulnp 'sport = :443' 2>/dev/null | grep -v '"hysteria"' | head -1 || true)
+  # UDP 443 must belong to our own ip-browser-hop unit (if already running) or be free.
+  local hop_pid udp
+  hop_pid=$(unit_pid ip-browser-hop.service)
+  if [ -n "$hop_pid" ]; then
+    udp=$(ss -Hulnp 'sport = :443' 2>/dev/null | grep -v "pid=${hop_pid}," | head -1 || true)
+  else
+    udp=$(ss -Hulnp 'sport = :443' 2>/dev/null | head -1 || true)
+  fi
   [ -z "$udp" ] || fail port_busy "UDP 443 is used by: $(printf '%s' "$udp" | grep -o 'users:(("[^"]*' | cut -d'"' -f2)"
-  local tcp; tcp=$(ss -Htlnp '( sport = :443 or sport = :80 )' 2>/dev/null | grep -v '"caddy"' | head -1 || true)
+  # TCP 80/443 must belong to our own ip-browser-web unit (if already running) or be free.
+  local web_pid tcp
+  web_pid=$(unit_pid ip-browser-web.service)
+  if [ -n "$web_pid" ]; then
+    tcp=$(ss -Htlnp '( sport = :443 or sport = :80 )' 2>/dev/null | grep -v "pid=${web_pid}," | head -1 || true)
+  else
+    tcp=$(ss -Htlnp '( sport = :443 or sport = :80 )' 2>/dev/null | head -1 || true)
+  fi
   if [ -n "$tcp" ]; then
     warn web_ports_busy "TCP 80/443 used by: $(printf '%s' "$tcp" | grep -o 'users:(("[^"]*' | cut -d'"' -f2) - XHTTP is skipped"
-    touch /tmp/ip-browser-no-web
-  else rm -f /tmp/ip-browser-no-web; fi
+    WEB_PORTS_BUSY=1
+  else
+    WEB_PORTS_BUSY=0
+  fi
 }
 
 install_binaries() {
@@ -156,6 +179,8 @@ install_binaries() {
 ensure_secrets() {
   mkdir -p "$ETC/devices" "$SITE" /var/lib/ip-browser/caddy
   getent passwd ipbrowser >/dev/null || useradd --system --home /var/lib/ip-browser --shell /usr/sbin/nologin ipbrowser
+  # Record schema=2 immediately on fresh installs so legacy migration can never misclassify pre-existing firewall rules.
+  if [ "$IS_FRESH" = 1 ]; then echo 2 > "$ETC/schema"; fi
   [ -s "$ETC/ip" ] || public_ip > "$ETC/ip"
   # The address clients dial (what the app reached over SSH) can differ from the exit
   # address websites see (NAT, a provider's floating IP). Default: the exit address.
@@ -207,8 +232,9 @@ add_device_files() { # name
 
 PRIVATE='"0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.0.0.0/24","192.0.2.0/24","192.168.0.0/16","198.18.0.0/15","198.51.100.0/24","203.0.113.0/24","224.0.0.0/4","240.0.0.0/4"'
 
+# Stage and validate configs before atomically replacing live files.
 write_configs() {
-  local users="" clients="" d
+  local users="" clients="" d f hy_tmp xr_tmp ca_tmp
   for f in "$ETC"/devices/*.hy; do
     [ -e "$f" ] || continue
     d=$(basename "$f" .hy)
@@ -216,7 +242,10 @@ write_configs() {
     clients="$clients{\"id\":\"$(cat "$ETC/devices/$d.id")\",\"email\":\"$d\"},"
   done
   clients=${clients%,}
-  cat > "$ETC/hysteria.yaml" <<EOF
+  hy_tmp=$(mktemp "$ETC/.hysteria.yaml.XXXXXX")
+  xr_tmp=$(mktemp --suffix=.json "$ETC/.xray.XXXXXX")
+  ca_tmp=$(mktemp "$ETC/.Caddyfile.XXXXXX")
+  cat > "$hy_tmp" <<EOF
 listen: :443
 tls:
   cert: $ETC/hy.crt
@@ -247,7 +276,7 @@ $(printf '%s' "$PRIVATE" | tr -d '"' | tr ',' '\n' | sed 's/^/    - reject(/; s/
     - v4(all)
 EOF
   local dec; dec=$(sed -n 1p "$ETC/vlessenc")
-  cat > "$ETC/xray.json" <<EOF
+  cat > "$xr_tmp" <<EOF
 {
   "log": {"loglevel": "warning", "access": "none"},
   "inbounds": [{
@@ -263,14 +292,11 @@ EOF
     {"type": "field", "port": "25", "outboundTag": "block"}]}
 }
 EOF
-  # The cover site answers on every address the phones dial (the endpoint typed in the app) and on the exit
-  # address, each with its own certificate: a request is routed by its Host, and a server reached through a
-  # second address (or a name) must serve that address too (21.11.2026: XHTTP to .88 was dropped by a site for .87).
   local ip ep sites plain
   ip=$(cat "$ETC/ip"); ep=$(cat "$ETC/endpoint" 2>/dev/null || echo "$ip")
   if [ "$ep" = "$ip" ]; then sites="https://$ip"; plain="http://$ip"
   else sites="https://$ep, https://$ip"; plain="http://$ep, http://$ip"; fi
-  cat > "$ETC/Caddyfile" <<EOF
+  cat > "$ca_tmp" <<EOF
 {
 	admin off
 	default_sni $ep
@@ -302,13 +328,45 @@ $plain {
 	redir https://{host}{uri} 308
 }
 EOF
+  if [ -x "$LIB/xray" ] && ! "$LIB/xray" run -test -c "$xr_tmp" >/dev/null 2>&1; then
+    rm -f "$hy_tmp" "$xr_tmp" "$ca_tmp"
+    return 1
+  fi
   [ -s "$SITE/index.html" ] || cat > "$SITE/index.html" <<'EOF'
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Field notes</title>
 <style>body{font:17px/1.6 Georgia,serif;max-width:640px;margin:48px auto;padding:0 20px;color:#222}h1{font-weight:normal}</style></head>
 <body><h1>Field notes</h1><p>Short notes on gardening, small repairs and long walks. New entries appear when the weather allows.</p>
 <h2>Tomatoes in a cold spring</h2><p>Start indoors, harden off for a week, and do not rush the soil.</p></body></html>
 EOF
+  mv -f "$hy_tmp" "$ETC/hysteria.yaml"
+  mv -f "$xr_tmp" "$ETC/xray.json"
+  mv -f "$ca_tmp" "$ETC/Caddyfile"
   fix_permissions
+}
+
+tx_snapshot() {
+  local bk f
+  bk=$(mktemp -d /run/ip-browser-tx.XXXXXX)
+  chmod 700 "$bk"
+  cp -a "$ETC/devices" "$bk/devices"
+  for f in hysteria.yaml xray.json Caddyfile; do
+    [ -f "$ETC/$f" ] && cp -a "$ETC/$f" "$bk/$f"
+  done
+  echo "$bk"
+}
+
+tx_rollback() { # backup_dir
+  local bk=$1 f
+  [ -d "$bk" ] || return 0
+  rm -rf "$ETC/devices"
+  cp -a "$bk/devices" "$ETC/devices"
+  for f in hysteria.yaml xray.json Caddyfile; do
+    [ -f "$bk/$f" ] && cp -a "$bk/$f" "$ETC/$f"
+  done
+  fix_permissions
+  systemctl restart ip-browser-hop.service ip-browser-xray.service >/dev/null 2>&1 || true
+  if [ -f "$ETC/xhttp-ok" ]; then systemctl restart ip-browser-web.service >/dev/null 2>&1 || true; fi
+  rm -rf "$bk"
 }
 
 write_units() {
@@ -399,7 +457,7 @@ EOF
   systemctl restart ip-browser-hop-ports.service
   fix_permissions
   open_port 443/udp; open_port 20000:29999/udp
-  if [ ! -f /tmp/ip-browser-no-web ]; then open_port 443/tcp; open_port 80/tcp; fi
+  if [ "$WEB_PORTS_BUSY" = 0 ]; then open_port 443/tcp; open_port 80/tcp; fi
 }
 
 # Firewall openings are recorded only if THIS installer added them (a rule that was already
@@ -433,13 +491,43 @@ close_port() { # remove one opening this installer added
 }
 record() { touch "$1"; chmod 600 "$1"; grep -qxF "$2" "$1" || echo "$2" >> "$1"; }
 
-# The homes whose authorized_keys may hold the app's keys: root, the user who ran sudo, and
+# The accounts whose authorized_keys may hold the app's keys: root, the user who ran sudo, and
 # the administrator recorded at install.
-admin_homes() {
+admin_users() {
   local u
   for u in root "${SUDO_USER:-root}" "$(cat "$ETC/admin" 2>/dev/null || echo root)"; do
-    getent passwd "$u" | cut -d: -f6
+    if [ -n "$u" ] && getent passwd "$u" >/dev/null 2>&1; then echo "$u"; fi
   done | sort -u
+}
+
+# Atomically write a user's authorized_keys without creating root-owned files inside an
+# unprivileged user's ~/.ssh directory or following symlinks across privilege boundaries.
+write_user_authorized_keys() { # user content_file
+  local u=$1 src=$2 home
+  home=$(getent passwd "$u" | cut -d: -f6)
+  if [ -z "$home" ] || [ ! -d "$home" ] || [ -L "$home" ]; then fail key "unsafe home for $u"; fi
+  [ ! -L "$home/.ssh" ] || fail key "refusing symlinked .ssh for $u"
+  [ ! -L "$home/.ssh/authorized_keys" ] || fail key "refusing symlinked authorized_keys for $u"
+  if [ "$u" = root ]; then
+    mkdir -p "$home/.ssh"; chmod 700 "$home/.ssh"
+    local tmp
+    tmp=$(umask 077 && mktemp "$home/.ssh/.ak.XXXXXX")
+    cat "$src" > "$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$home/.ssh/authorized_keys"
+  else
+    # shellcheck disable=SC2016 # these variables are expanded by the target user's shell
+    runuser -u "$u" -- sh -euc '
+      umask 077
+      mkdir -p "$1/.ssh"
+      chmod 700 "$1/.ssh"
+      [ ! -L "$1/.ssh" ] && [ ! -L "$1/.ssh/authorized_keys" ]
+      tmp=$(mktemp "$1/.ssh/.ak.XXXXXX")
+      cat > "$tmp"
+      chmod 600 "$tmp"
+      mv -f "$tmp" "$1/.ssh/authorized_keys"
+    ' _ "$home" < "$src"
+  fi
 }
 
 # The app's management keys follow ONE rule, whichever version of this installer added them: a key
@@ -449,43 +537,43 @@ admin_homes() {
 # installs again to manage the server). Run after every change of devices and keys; $ETC/added.keys
 # is what it leaves (<authorized_keys file> <blob> <device>).
 reconcile_keys() {
-  [ -d "$ETC/devices" ] && [ -x "$MANAGE" ] || return 0
-  local h f line dev blob gone=0
-  : > "$ETC/added.keys.new"
-  for h in $(admin_homes); do
+  [ -d "$ETC/devices" ] && [ -x "$MANAGE" ] && [ -O "$MANAGE" ] && [ ! -L "$MANAGE" ] || return 0
+  local u h f line dev blob gone=0 list_tmp ak_tmp
+  list_tmp=$(umask 077 && mktemp "$ETC/.added.keys.XXXXXX")
+  for u in $(admin_users); do
+    h=$(getent passwd "$u" | cut -d: -f6)
     f=$h/.ssh/authorized_keys
-    [ -f "$f" ] || continue
-    : > "$f.ipb"
+    if [ ! -f "$f" ] || [ -L "$h/.ssh" ] || [ -L "$f" ]; then continue; fi
+    ak_tmp=$(umask 077 && mktemp "$ETC/.ak.XXXXXX")
     while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in
         *" ip-browser"|*" ip-browser:"*)
           dev=${line##* ip-browser}; dev=${dev#:}
           blob=$(printf '%s\n' "$line" | grep -o 'ssh-ed25519 [A-Za-z0-9+/=]*' | head -1 | cut -d' ' -f2 || true)
           if [ -n "$dev" ] && valid_name "$dev" && [ -f "$ETC/devices/$dev.hy" ] && [ -n "$blob" ]; then
-            echo "restrict,command=\"$MANAGE --ssh\" ssh-ed25519 $blob ip-browser:$dev" >> "$f.ipb"
-            echo "$f $blob $dev" >> "$ETC/added.keys.new"
+            echo "restrict,command=\"$MANAGE --ssh\" ssh-ed25519 $blob ip-browser:$dev" >> "$ak_tmp"
+            echo "$f $blob $dev" >> "$list_tmp"
           else
             gone=$((gone + 1))
           fi ;;
-        *) printf '%s\n' "$line" >> "$f.ipb" ;;
+        *) printf '%s\n' "$line" >> "$ak_tmp" ;;
       esac
     done < "$f"
-    if cmp -s "$f" "$f.ipb"; then rm -f "$f.ipb"; else cat "$f.ipb" > "$f"; rm -f "$f.ipb"; fi
+    if ! cmp -s "$f" "$ak_tmp"; then write_user_authorized_keys "$u" "$ak_tmp"; fi
+    rm -f "$ak_tmp"
   done
-  mv -f "$ETC/added.keys.new" "$ETC/added.keys"; chmod 600 "$ETC/added.keys"
+  mv -f "$list_tmp" "$ETC/added.keys"; chmod 600 "$ETC/added.keys"
   if [ "$gone" -gt 0 ]; then warn legacy_keys "$gone management key(s) of no device on this server were removed"; fi
 }
 
 # Servers installed before 21.11.2026 did not write their firewall openings down. Once: the openings
 # certainly made by the old installer are recorded as its own; an opening that may be the
-# administrator's is kept and named at uninstall.
+# administrator's is kept and named at uninstall. Never runs on a fresh schema=2 install.
 migrate_legacy() {
   [ -f "$ETC/ip" ] || return 0
   [ "$(cat "$ETC/schema" 2>/dev/null || echo 1)" -ge 2 ] && return 0
   local f
   if [ ! -f "$ETC/added.ufw" ] && command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-    # The old installer allowed 443/udp, the hop range, 443/tcp and 80/tcp, in this order: a TCP
-    # rule listed before them was there already (the administrator's).
     local rules first n r
     rules=$(ufw show added 2>/dev/null | sed -n 's/^ufw allow //p')
     first=$(printf '%s\n' "$rules" | grep -nx -e 443/udp -e 20000:29999/udp | head -1 | cut -d: -f1 || true)
@@ -500,7 +588,7 @@ migrate_legacy() {
     for f in 443/udp 20000-29999/udp; do
       if firewall-cmd -q --permanent --query-port="$f"; then record "$ETC/added.firewalld" "$f"; fi
     done
-    for f in 443/tcp 80/tcp; do   # no order to tell by
+    for f in 443/tcp 80/tcp; do
       if firewall-cmd -q --permanent --query-port="$f"; then record "$ETC/kept.firewalld" "$f"; fi
     done
   fi
@@ -516,28 +604,107 @@ retire_previous() {
       rm -f "$ETC/devices/$d".*; changed=1
     fi
   done
-  if [ -n "$changed" ]; then write_configs; restart_all; fi
+  if [ -n "$changed" ]; then write_configs || fail core "invalid config"; restart_all; fi
 }
 
-restart_all() {
+restart_all_tx() {
   systemctl enable ip-browser-hop.service ip-browser-xray.service >/dev/null 2>&1
-  systemctl restart ip-browser-hop.service ip-browser-xray.service
-  # The website front runs only while it can serve (an install before its certificate step, or
-  # XHTTP proven): a HOP-only server never gets Caddy back by adding or retiring a device.
-  if [ -f "$ETC/xhttp-ok" ] || { [ "$VERB" = install ] && [ -z "${WEB_DECIDED:-}" ]; }; then
-    systemctl enable ip-browser-web.service >/dev/null 2>&1
+  systemctl restart ip-browser-hop.service ip-browser-xray.service || return 1
+  if [ -f "$ETC/xhttp-ok" ] || { [ "$VERB" = install ] && [ -z "${WEB_DECIDED:-}" ] && [ "$WEB_PORTS_BUSY" = 0 ]; }; then
+    systemctl enable ip-browser-web.service >/dev/null 2>&1 || true
     systemctl restart ip-browser-web.service || true
   fi
   sleep 2
-  systemctl is-active --quiet ip-browser-hop.service || fail hop_start "$(journalctl -u ip-browser-hop -n 3 --no-pager -o cat | tr '\n' ' ')"
-  systemctl is-active --quiet ip-browser-xray.service || fail core "$(journalctl -u ip-browser-xray -n 3 --no-pager -o cat | tr '\n' ' ')"
+  systemctl is-active --quiet ip-browser-hop.service || return 2
+  systemctl is-active --quiet ip-browser-xray.service || return 3
+  return 0
 }
 
-xhttp_ready() { # a real, publicly trusted certificate is served on the address the phones dial
-  local ep; ep=$(cat "$ETC/endpoint" 2>/dev/null || cat "$ETC/ip")
-  for _ in $(seq 1 "${1:-45}"); do
-    curl -fsS --max-time 4 -o /dev/null "https://$ep/" 2>/dev/null && return 0
-    sleep 2
+restart_all() {
+  local rc=0
+  restart_all_tx || rc=$?
+  [ "$rc" -eq 0 ] && return 0
+  [ "$rc" -eq 2 ] && fail hop_start "$(journalctl -u ip-browser-hop -n 3 --no-pager -o cat | tr '\n' ' ')"
+  fail core "$(journalctl -u ip-browser-xray -n 3 --no-pager -o cat | tr '\n' ' ')"
+}
+
+# End-to-end probe of the issued XHTTP credentials against our own Caddy+Xray stack:
+# verifies TCP 443 belongs to ip-browser-web, 127.0.0.1:10443 belongs to ip-browser-xray,
+# a publicly trusted TLS certificate serves our cover site on $ep, and a real Xray XHTTP
+# connection using this device's credentials exits with this server's public IPv4.
+xhttp_probe_exit() { # device deadline
+  local d=$1 deadline=$2 ep ip id enc path pdir p pport="" xpid seen="" u remaining
+  ep=$(cat "$ETC/endpoint" 2>/dev/null || cat "$ETC/ip")
+  ip=$(cat "$ETC/ip")
+  id=$(cat "$ETC/devices/$d.id")
+  enc=$(sed -n 2p "$ETC/vlessenc")
+  path=$(cat "$ETC/path")
+  for p in $(seq 18443 18499); do
+    if ! ss -Htln "sport = :$p" 2>/dev/null | grep -q .; then pport=$p; break; fi
+  done
+  [ -n "$pport" ] || return 1
+  pdir=$(mktemp -d /run/ip-browser-probe.XXXXXX)
+  chmod 700 "$pdir"
+  cat > "$pdir/client.json" <<EOF
+{
+  "log": {"loglevel": "none"},
+  "inbounds": [{"listen": "127.0.0.1", "port": $pport, "protocol": "http"}],
+  "outbounds": [{
+    "protocol": "vless",
+    "settings": {
+      "vnext": [{
+        "address": "$ep",
+        "port": 443,
+        "users": [{"id": "$id", "encryption": "$enc"}]
+      }]
+    },
+    "streamSettings": {
+      "network": "xhttp",
+      "security": "tls",
+      "tlsSettings": {"serverName": "$ep", "alpn": ["h2"]},
+      "xhttpSettings": {"path": "$path", "mode": "auto"}
+    }
+  }]
+}
+EOF
+  "$LIB/xray" run -c "$pdir/client.json" >/dev/null 2>&1 9>&- &
+  xpid=$!
+  for _ in $(seq 1 20); do
+    ss -Htln "sport = :$pport" 2>/dev/null | grep -q . && break
+    sleep 0.2
+  done
+  for u in https://checkip.amazonaws.com https://api.ipify.org; do
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || break
+    if [ "$remaining" -gt 8 ]; then remaining=8; fi
+    seen=$(curl -4 -fsS --max-time "$remaining" -x "http://127.0.0.1:$pport" "$u" 2>/dev/null | tr -d ' \r\n') || true
+    [ -n "$seen" ] && break
+  done
+  kill "$xpid" 2>/dev/null || true
+  wait "$xpid" 2>/dev/null || true
+  rm -rf "$pdir"
+  [ -n "$seen" ] && [ "$seen" = "$ip" ]
+}
+
+xhttp_ready() { # seconds device
+  local wait_seconds=${1:-60} d=${2:-$DEVICE} ep web_pid xray_pid remaining
+  local deadline=$((SECONDS + wait_seconds))
+  ep=$(cat "$ETC/endpoint" 2>/dev/null || cat "$ETC/ip")
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    systemctl is-active --quiet ip-browser-web.service || { sleep 1; continue; }
+    systemctl is-active --quiet ip-browser-xray.service || { sleep 1; continue; }
+    web_pid=$(unit_pid ip-browser-web.service)
+    xray_pid=$(unit_pid ip-browser-xray.service)
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || break
+    if [ "$remaining" -gt 4 ]; then remaining=4; fi
+    if [ -n "$web_pid" ] && [ -n "$xray_pid" ] \
+      && ss -Htlnp 'sport = :443' 2>/dev/null | grep -q "pid=${web_pid}," \
+      && ss -Htlnp 'sport = :10443' 2>/dev/null | grep -q "pid=${xray_pid}," \
+      && curl -fsS --max-time "$remaining" "https://$ep/" 2>/dev/null | grep -q "Field notes"; then
+      xhttp_probe_exit "$d" "$deadline" && return 0
+    fi
+    if [ "$SECONDS" -lt "$deadline" ]; then sleep 1; fi
   done
   return 1
 }
@@ -550,7 +717,6 @@ links_for() { # device -> JSON array of share links
   hop="hy2://$d:$pass@$ep:443,$HOP_RANGE/?sni=$sni&obfs=salamander&obfs-password=$(cat "$ETC/obfs")&pcs=$pinv#HOP"
   out="[$(jstr "$hop")"
   if [ -f "$ETC/xhttp-ok" ]; then
-    # the certificate is checked for the address the phone dials (the site has one for it)
     xh="vless://$id@$ep:443?encryption=$enc&security=tls&type=xhttp&path=$(printf '%s' "$path" | sed 's#/#%2F#g')&mode=auto&alpn=h2&fp=chrome#XHTTP"
     out="$out,$(jstr "$xh")"
   fi
@@ -558,7 +724,7 @@ links_for() { # device -> JSON array of share links
 }
 
 # For a person who ran this in the provider's web console (SSH from their network was blocked):
-# one ipbrowser:// key to paste into IP Browser, and the same as a QR code to scan.
+# one ipbrowser:// key to paste into IPSurf, and the same as a QR code to scan.
 print_key() {
   local d=$1 links b64 name key
   links=$(links_for "$d" | sed 's/^\[//; s/\]$//; s/","/\n/g; s/^"//; s/"$//')
@@ -566,8 +732,8 @@ print_key() {
   name=$(hostname | tr -cd 'A-Za-z0-9.-' | cut -c1-30)
   key="ipbrowser://add?n=$name&ip=$(cat "$ETC/ip")&l=$b64"
   echo
-  echo "=== IP Browser access key for device '$d' ==="
-  echo "In IP Browser: Servers -> Add by key or QR -> paste this line or scan the code."
+  echo "=== IPSurf access key for device '$d' ==="
+  echo "In IPSurf: Servers -> Add by key or QR -> paste this line or scan the code."
   echo
   echo "$key"
   echo
@@ -580,8 +746,11 @@ print_key() {
 # root without a password - never a general root shell.
 install_manager() {
   [ -f "$0" ] && grep -q 'IP Browser server installer' "$0" 2>/dev/null || return 0
-  install -o root -g root -m 0755 "$0" "$LIB/install.sh.new" && mv -f "$LIB/install.sh.new" "$LIB/install.sh"
-  cat > "$MANAGE.new" <<'MANAGER'
+  local tmp_inst tmp_mgr tmp_sudo
+  tmp_inst=$(umask 022 && mktemp "$LIB/.install.sh.XXXXXX")
+  install -o root -g root -m 0755 "$0" "$tmp_inst" && mv -f "$tmp_inst" "$LIB/install.sh"
+  tmp_mgr=$(umask 022 && mktemp "$(dirname "$MANAGE")/.ip-browser-manage.XXXXXX")
+  cat > "$tmp_mgr" <<'MANAGER'
 #!/bin/sh
 # IP Browser: the only commands the app's management key runs (installed by install.sh).
 set -eu
@@ -601,65 +770,241 @@ esac
 [ "$(id -u)" = 0 ] || exec sudo -n /usr/local/sbin/ip-browser-manage "$@"
 exec /bin/bash /usr/local/lib/ip-browser/install.sh "$@"
 MANAGER
-  chown root:root "$MANAGE.new"; chmod 755 "$MANAGE.new"; mv -f "$MANAGE.new" "$MANAGE"
+  chown root:root "$tmp_mgr"; chmod 755 "$tmp_mgr"; mv -f "$tmp_mgr" "$MANAGE"
   local admin=${SUDO_USER:-root}
   echo "$admin" > "$ETC/admin"; chmod 600 "$ETC/admin"
   if [ "$admin" != root ] && printf '%s' "$admin" | grep -Eq '^[a-z_][a-z0-9_.-]{0,31}$' && [ -d /etc/sudoers.d ]; then
-    printf '# IP Browser: the app manages this server through one command only\n%s ALL=(root) NOPASSWD: %s\n' "$admin" "$MANAGE" > "$SUDOERS.new"
-    chmod 440 "$SUDOERS.new"
-    if visudo -cf "$SUDOERS.new" >/dev/null 2>&1; then mv -f "$SUDOERS.new" "$SUDOERS"
-    else rm -f "$SUDOERS.new"; warn sudoers "visudo refused the rule - devices are managed by password only"; fi
+    tmp_sudo=$(umask 077 && mktemp /etc/sudoers.d/.ip-browser.XXXXXX)
+    printf '# IP Browser: the app manages this server through one command only\n%s ALL=(root) NOPASSWD: %s\n' "$admin" "$MANAGE" > "$tmp_sudo"
+    chmod 440 "$tmp_sudo"
+    if visudo -cf "$tmp_sudo" >/dev/null 2>&1; then mv -f "$tmp_sudo" "$SUDOERS"
+    else rm -f "$tmp_sudo"; warn sudoers "visudo refused the rule - devices are managed by password only"; fi
   fi
 }
 
 authorize_key() {
   [ -n "$PUBKEY" ] || return 0
   printf '%s' "$PUBKEY" | grep -Eq '^ssh-ed25519 [A-Za-z0-9+/=]+( .*)?$' || fail key "management key is not ssh-ed25519"
-  local admin=${SUDO_USER:-root} home blob f
+  # Never install an unrestricted SSH key: the forced-command wrapper MUST exist and be root-owned.
+  if [ ! -x "$MANAGE" ] || [ ! -O "$MANAGE" ] || [ -L "$MANAGE" ]; then fail manager "management command $MANAGE is missing or unsafe"; fi
+  local admin=${SUDO_USER:-root} home blob f ak_tmp
   home=$(getent passwd "$admin" | cut -d: -f6); [ -n "$home" ] || home=/root
   blob=$(printf '%s' "$PUBKEY" | cut -d' ' -f2)
   f=$home/.ssh/authorized_keys
-  mkdir -p "$home/.ssh"; chmod 700 "$home/.ssh"
-  touch "$f"; chmod 600 "$f"
-  # The key belongs to the device it was given with (reconcile_keys keeps it while that device exists).
-  grep -vF " $blob" "$f" > "$f.ipb" || true
-  if [ -x "$MANAGE" ]; then echo "restrict,command=\"$MANAGE --ssh\" ssh-ed25519 $blob ip-browser:$DEVICE" >> "$f.ipb"
-  else echo "ssh-ed25519 $blob ip-browser:$DEVICE" >> "$f.ipb"; fi
-  cat "$f.ipb" > "$f"; rm -f "$f.ipb"
-  chown -R "$admin": "$home/.ssh" 2>/dev/null || true
+  if [ -L "$home/.ssh" ] || [ -L "$f" ]; then fail key "refusing symlinked ssh files for $admin"; fi
+  ak_tmp=$(umask 077 && mktemp "$ETC/.ak.XXXXXX")
+  if [ -f "$f" ]; then grep -vF " $blob" "$f" > "$ak_tmp" || true; fi
+  echo "restrict,command=\"$MANAGE --ssh\" ssh-ed25519 $blob ip-browser:$DEVICE" >> "$ak_tmp"
+  write_user_authorized_keys "$admin" "$ak_tmp"
+  rm -f "$ak_tmp"
 }
 
-# Every management verb first brings an older server's records up to date, and keys follow devices.
-if [ "$VERB" != install ] && [ "$VERB" != uninstall ]; then migrate_legacy; reconcile_keys; fi
+# Application-owned files whose contents may change during an installation.
+# Package installation is a preflight step. OS package state belongs to apt.
+install_units=(ip-browser-hop.service ip-browser-xray.service ip-browser-web.service ip-browser-hop-ports.service)
+install_ports=(443/udp 20000:29999/udp 443/tcp 80/tcp)
+
+install_paths() {
+  printf '%s\n' "$ETC" "$LIB" /var/lib/ip-browser "$MANAGE" "$SUDOERS"
+  printf '/etc/systemd/system/%s\n' "${install_units[@]}"
+}
+
+install_key_lines() { # managed|other
+  local blob
+  blob=$(printf '%s' "$PUBKEY" | cut -d' ' -f2)
+  awk -v mode="$1" -v blob="$blob" '
+    { managed = ($0 ~ / ip-browser($|:)/ || (blob != "" && index($0, " " blob)))
+      if ((mode == "managed") == managed) print }
+  '
+}
+
+install_snapshot() {
+  local f u home unit port rule
+  install_backup=$(mktemp -d /var/lib/.ip-browser-install.XXXXXX)
+  trap 'finish_install "$?"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 141' PIPE
+  trap 'exit 143' TERM
+  mkdir "$install_backup/files" "$install_backup/keys"
+  while IFS= read -r f; do
+    if [ -e "$f" ] || [ -L "$f" ]; then cp -a --parents -- "$f" "$install_backup/files"; fi
+  done < <(install_paths)
+  for unit in "${install_units[@]}"; do
+    systemctl is-enabled "$unit" > "$install_backup/$unit.enabled" 2>/dev/null || true
+    if systemctl is-active --quiet "$unit"; then touch "$install_backup/$unit.active"; fi
+  done
+  nft list table inet ip_browser > "$install_backup/nft" 2>/dev/null || true
+  if getent passwd ipbrowser >/dev/null; then touch "$install_backup/user"; fi
+  for u in $(admin_users); do
+    home=$(getent passwd "$u" | cut -d: -f6)
+    f=$home/.ssh/authorized_keys
+    if [ -z "$home" ] || [ ! -d "$home" ] || [ -L "$home" ] || [ -L "$home/.ssh" ] || [ -L "$f" ]; then continue; fi
+    if [ -f "$f" ]; then
+      runuser -u "$u" -- cat -- "$f" | install_key_lines managed > "$install_backup/keys/$u"
+    else
+      touch "$install_backup/keys/$u"
+    fi
+  done
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw show added > "$install_backup/ufw"
+  fi
+  if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+    touch "$install_backup/firewalld"
+    for port in "${install_ports[@]}"; do
+      rule=${port//:/-}
+      if firewall-cmd -q --permanent --query-port="$rule"; then printf '%s\n' "$rule" >> "$install_backup/firewalld"; fi
+    done
+  fi
+  install_snapshot_ready=1
+}
+
+restore_install_firewall() {
+  local bk=$1 port rule current failed=0 reload=0
+  if [ -f "$bk/ufw" ]; then
+    current=$(ufw show added) || return 1
+    for port in "${install_ports[@]}"; do
+      if grep -qxF "ufw allow $port" "$bk/ufw"; then
+        if ! grep -qxF "ufw allow $port" <<< "$current"; then ufw allow "$port" || failed=1; fi
+      elif grep -qxF "ufw allow $port" <<< "$current"; then
+        ufw --force delete allow "$port" || failed=1
+      fi
+    done
+  fi
+  if [ -f "$bk/firewalld" ]; then
+    for port in "${install_ports[@]}"; do
+      rule=${port//:/-}
+      if grep -qxF "$rule" "$bk/firewalld"; then
+        if ! firewall-cmd -q --permanent --query-port="$rule"; then
+          firewall-cmd -q --permanent --add-port="$rule" || failed=1
+          reload=1
+        fi
+      elif firewall-cmd -q --permanent --query-port="$rule"; then
+        firewall-cmd -q --permanent --remove-port="$rule" || failed=1
+        reload=1
+      fi
+    done
+    if [ "$reload" = 1 ]; then firewall-cmd -q --reload || failed=1; fi
+  fi
+  return "$failed"
+}
+
+rollback_install() {
+  local bk=$1 f unit u home failed=0
+  # Stop the attempted services so they cannot write while their preimage is restored.
+  for unit in "${install_units[@]}"; do
+    if systemctl is-active --quiet "$unit"; then systemctl stop "$unit" || failed=1; fi
+    case "$(systemctl is-enabled "$unit" 2>/dev/null || true)" in
+      enabled|enabled-runtime) systemctl disable "$unit" || failed=1 ;;
+    esac
+  done
+  while IFS= read -r f; do
+    rm -rf -- "$f" || failed=1
+    if [ -e "$bk/files$f" ] || [ -L "$bk/files$f" ]; then cp -a -- "$bk/files$f" "$f" || failed=1; fi
+  done < <(install_paths)
+  for f in "$bk"/keys/*; do
+    [ -f "$f" ] || continue
+    u=${f##*/}
+    home=$(getent passwd "$u" | cut -d: -f6)
+    if [ -z "$home" ] || [ ! -d "$home" ] || [ -L "$home" ] || [ -L "$home/.ssh" ] || [ -L "$home/.ssh/authorized_keys" ]; then
+      failed=1
+      continue
+    fi
+    : > "$bk/authorized_keys"
+    if [ -f "$home/.ssh/authorized_keys" ]; then
+      runuser -u "$u" -- cat -- "$home/.ssh/authorized_keys" | install_key_lines other > "$bk/authorized_keys" || { failed=1; continue; }
+    fi
+    cat "$f" >> "$bk/authorized_keys" || { failed=1; continue; }
+    if [ -s "$bk/authorized_keys" ] || [ -f "$home/.ssh/authorized_keys" ]; then
+      (write_user_authorized_keys "$u" "$bk/authorized_keys") || failed=1
+    fi
+  done
+  systemctl daemon-reload || failed=1
+  restore_install_firewall "$bk" || failed=1
+  for unit in "${install_units[@]}"; do
+    case "$(cat "$bk/$unit.enabled")" in
+      enabled) systemctl enable "$unit" || failed=1 ;;
+      enabled-runtime) systemctl enable --runtime "$unit" || failed=1 ;;
+    esac
+    if [ -f "$bk/$unit.active" ]; then systemctl start "$unit" || failed=1; fi
+  done
+  if nft list table inet ip_browser >/dev/null 2>&1; then nft delete table inet ip_browser || failed=1; fi
+  if [ -s "$bk/nft" ]; then nft -f "$bk/nft" || failed=1; fi
+  if [ ! -f "$bk/user" ] && getent passwd ipbrowser >/dev/null; then userdel ipbrowser || failed=1; fi
+  return "$failed"
+}
+
+finish_install() {
+  local code=$1 restored=0
+  trap - EXIT
+  trap '' HUP INT TERM PIPE
+  if [ "${install_snapshot_ready:-0}" = 1 ] && [ "${install_committed:-0}" != 1 ]; then
+    if [ "$code" -eq 0 ]; then code=1; fi
+    # SSH may have closed both streams. Restore against a private local log.
+    if rollback_install "$install_backup" > "$install_backup/rollback.log" 2>&1; then
+      restored=1
+    else
+      warn install_rollback_failed "previous state is in $install_backup" || true
+      exit "$code"
+    fi
+  fi
+  rm -rf -- "$install_backup"
+  if [ "$restored" = 1 ]; then warn install_restored "previous IP Browser state restored" || true; fi
+  exit "$code"
+}
+
+# Readers take the same lock in shared mode and never migrate live state.
+case "$VERB" in
+  install|add-device|revoke-device|uninstall) acquire_lock -x ;;
+  status|list-devices) acquire_lock -s ;;
+esac
 
 case "$VERB" in
   install)
+    [ ! -f "$ETC/ip" ] && IS_FRESH=1
     [ -n "$DEVICE" ] || DEVICE="phone-$(rand 4)"
     step 1 "Checking the server"; install_packages
+    install_snapshot
+    if [ "$IS_FRESH" = 0 ]; then migrate_legacy; fi
     step 2 "Downloading Hysteria $HY_VER, Xray $XRAY_VER, Caddy $CADDY_VER (checksums pinned)"; install_binaries
     step 3 "Creating keys"; ensure_secrets
     step 4 "Adding this device"; add_device_files "$DEVICE"
-    step 5 "Writing the configuration"; write_configs; write_units
+    step 5 "Writing the configuration"; write_configs || fail core "invalid server configuration"; write_units
     step 6 "Opening UDP 443 and the hop range"; write_firewall
     step 7 "Starting the tunnel"; restart_all
     step 8 "Getting a certificate for the website front (up to 60 s)"
-    if [ ! -f /tmp/ip-browser-no-web ] && xhttp_ready 30; then touch "$ETC/xhttp-ok"
-    else rm -f "$ETC/xhttp-ok"; systemctl disable --now ip-browser-web >/dev/null 2>&1 || true
+    if [ "$WEB_PORTS_BUSY" = 0 ] && xhttp_ready 60 "$DEVICE"; then touch "$ETC/xhttp-ok"
+    else
+      if [ -f "$ETC/xhttp-ok" ]; then
+        warn xhttp_unavailable "XHTTP is unavailable, the verified HOP route remains"
+      elif [ "$WEB_PORTS_BUSY" = 0 ]; then
+        warn no_certificate "Let's Encrypt gave no certificate for $(cat "$ETC/endpoint") (TCP 80 closed by the provider or NAT) - XHTTP is skipped"
+      fi
+      rm -f "$ETC/xhttp-ok"
+      systemctl disable --now ip-browser-web >/dev/null 2>&1 || true
       close_port 443/tcp; close_port 80/tcp
-      [ -f /tmp/ip-browser-no-web ] || warn no_certificate "Let's Encrypt gave no certificate for $(cat "$ETC/endpoint") (TCP 80 closed by the provider or NAT) - XHTTP is skipped"; fi
+    fi
     WEB_DECIDED=1
     install_manager
     authorize_key
-    migrate_legacy
     retire_previous
     reconcile_keys
     step 9 "Done"
     result "{\"ip\":$(jstr "$(cat "$ETC/ip")"),\"device\":$(jstr "$DEVICE"),\"xhttp\":$([ -f "$ETC/xhttp-ok" ] && echo true || echo false),\"links\":$(links_for "$DEVICE")}"
     if [ -z "$PUBKEY" ]; then print_key "$DEVICE"; fi
+    install_committed=1
     ;;
   add-device)
     [ -n "$DEVICE" ] || fail device "--device required"
-    add_device_files "$DEVICE"; write_configs; restart_all
+    migrate_legacy
+    bk=$(tx_snapshot)
+    add_device_files "$DEVICE"
+    if ! write_configs || ! restart_all_tx; then
+      tx_rollback "$bk"
+      fail core "failed to apply configuration for device $DEVICE; previous configuration restored"
+    fi
+    rm -rf "$bk"
+    reconcile_keys
     result "{\"ip\":$(jstr "$(cat "$ETC/ip")"),\"device\":$(jstr "$DEVICE"),\"links\":$(links_for "$DEVICE")}"
     ;;
   list-devices)
@@ -672,14 +1017,23 @@ case "$VERB" in
     count=0; for f in "$ETC"/devices/*.hy; do if [ -e "$f" ]; then count=$((count + 1)); fi; done
     # Without any device the tunnel has no user and cannot run: removing the last one is uninstall.
     [ "$count" -gt 1 ] || fail last_device "$DEVICE is the only device; to remove everything run: sudo $MANAGE uninstall"
-    rm -f "$ETC/devices/$DEVICE".*; reconcile_keys; write_configs; restart_all
+    migrate_legacy
+    bk=$(tx_snapshot)
+    rm -f "$ETC/devices/$DEVICE".*
+    if ! write_configs || ! restart_all_tx; then
+      tx_rollback "$bk"
+      fail core "failed to apply configuration after revoking $DEVICE; previous configuration restored"
+    fi
+    rm -rf "$bk"
+    reconcile_keys
     result "{\"revoked\":$(jstr "$DEVICE")}"
     ;;
   status)
     result "{\"ip\":$(jstr "$(cat "$ETC/ip" 2>/dev/null)"),\"hop\":\"$(systemctl is-active ip-browser-hop)\",\"xray\":\"$(systemctl is-active ip-browser-xray)\",\"web\":\"$(systemctl is-active ip-browser-web)\",\"versions\":$(jstr "$(cat "$LIB/versions" 2>/dev/null)")}"
     ;;
   uninstall)
-    homes=$(admin_homes)
+    migrate_legacy
+    users=$(admin_users)
     kept=""
     while read -r r; do kept="$kept$(jstr "ufw allow $r"),"; done < <(cat "$ETC/kept.ufw" 2>/dev/null)
     while read -r r; do kept="$kept$(jstr "firewall-cmd --add-port=$r"),"; done < <(cat "$ETC/kept.firewalld" 2>/dev/null)
@@ -690,8 +1044,15 @@ case "$VERB" in
     while read -r r; do close_port "$r"; done < <(cat "$ETC/added.ufw" 2>/dev/null)
     while read -r r; do close_port "$(printf '%s' "$r" | tr '-' ':')"; done < <(cat "$ETC/added.firewalld" 2>/dev/null)
     # every key of the app carries the comment «ip-browser[:<device>]»
-    for h in $homes; do
-      if [ -f "$h/.ssh/authorized_keys" ]; then sed -i -e '/ ip-browser$/d' -e '/ ip-browser:[a-z0-9-]*$/d' "$h/.ssh/authorized_keys"; fi
+    for u in $users; do
+      h=$(getent passwd "$u" | cut -d: -f6)
+      f=$h/.ssh/authorized_keys
+      if [ -f "$f" ] && [ ! -L "$h/.ssh" ] && [ ! -L "$f" ]; then
+        ak_tmp=$(umask 077 && mktemp /run/.ipb-ak.XXXXXX)
+        sed -e '/ ip-browser$/d' -e '/ ip-browser:[a-z0-9-]*$/d' "$f" > "$ak_tmp"
+        if ! cmp -s "$f" "$ak_tmp"; then write_user_authorized_keys "$u" "$ak_tmp"; fi
+        rm -f "$ak_tmp"
+      fi
     done
     rm -f "$SUDOERS" "$MANAGE"
     rm -rf "$ETC" "$LIB" /var/lib/ip-browser

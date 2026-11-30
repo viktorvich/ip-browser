@@ -1,4 +1,4 @@
-# Leaks past WebKit's proxy — what was measured and what IP Browser does
+# Leaks past WebKit's proxy — what was measured and what IPSurf does
 
 iOS lets a browser route WebKit through a proxy (`WKWebsiteDataStore.proxyConfigurations`, iOS 17+). Some WebKit features ignore it and connect from the device itself, which reveals the device's real address. We measured them on iOS 26.4, 27.0 and 27.2 simulators and on an iPhone Air with iOS 26.3.1 (November 2026), with the tunnel up and a real exit server.
 
@@ -10,7 +10,7 @@ iOS lets a browser route WebKit through a proxy (`WKWebsiteDataStore.proxyConfig
 
 ## Results
 
-| Channel | Without protection | IP Browser |
+| Channel | Without protection | IPSurf |
 |---|---|---|
 | WebRTC | iOS 26.4 and 27.2: `srflx` candidate with the device's real address while websites saw the server | Removed in every frame before page scripts: 0 candidates (iOS 26.3.1 device, 26.4, 27.2) |
 | WebTransport | iOS 26.4: QUIC Initial packets from the device straight to the target, from a page **and from a worker**. iOS 27.0 and 27.2: rejected through a proxy, no packet | Removed in every frame; on iOS 26.4–26.x the app turns on WebKit Lockdown, which removes it from the engine, workers included: 0 packets |
@@ -29,6 +29,6 @@ Not covered by any app: iOS system services (software updates, certificate statu
 
 In the app: **Settings → Leak test**. It reports the scope of the local checks and whether the DNS blocking rules are installed; its external DNS-test link opens through the active profile. The local page does not measure external DNS by itself. It shows the exit address, the number of WebRTC candidates, every frame where a leaking feature would be reachable, the clock pages see in every context and the location answer.
 
-Not covered: a site's service worker, or a worker loaded from a script file, sees the phone's own time zone (WebKit runs no page script there). Accept-Language and `navigator.language` stay the phone's language: they say which language you read, not where you are.
+Not covered: if the public geolocation service used to learn the server's time zone (`Region.lookup`) cannot be reached through the tunnel, websites fall back to the device's own time zone until a later lookup succeeds. A site's service worker, or a worker loaded from an external script URL (rather than a `Blob`), also sees the phone's own time zone because WebKit runs no page user script there. Accept-Language and `navigator.language` stay the phone's language: they say which language you read, not where you are.
 
 Copies use a new profile UUID and a new persistent WebKit data store even when their server credentials match. Cookies, local storage, caches, service workers, browser history and tabs are not copied. Copies share the exit IP and device/browser characteristics: this is data isolation, not a guarantee that a site cannot correlate visits.

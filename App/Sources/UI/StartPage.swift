@@ -4,14 +4,13 @@ import SwiftUI
 final class StartPageModel: ObservableObject {
     enum Status: Equatable {
         case noServer
-        case connecting(server: String, diagnosis: String?)
+        case connecting(title: String, detail: String)
         case offline(server: String)
         case verified(server: String, ip: String)
         case mismatch(expected: String, seen: String)
         case failed(String)
     }
     @Published var status: Status = .noServer
-    @Published var pending: URL?
     var open: (URL) -> Void = { _ in }
     var install: () -> Void = {}
     var haveKey: () -> Void = {}
@@ -125,12 +124,10 @@ struct StartPageView: View {
                 Button(action: model.haveKey) { Text(L("home.haveKey")).frame(maxWidth: .infinity) }
                     .buttonStyle(.bordered).controlSize(.large).accessibilityIdentifier("homeSecondary")
             }
-        case .connecting(let server, let diagnosis):
+        case .connecting(let title, let detail):
             card(
                 icon: "arrow.triangle.2.circlepath", tint: .orange,
-                title: String(format: L("start.connecting"), server),
-                text: (model.pending == nil ? L("home.connecting") : L("home.pending"))
-                    + (diagnosis.map { "\n\n" + $0 } ?? "")
+                title: title, text: detail
             ) {
                 Button(action: model.servers) { Text(L("servers")).frame(maxWidth: .infinity) }.buttonStyle(.bordered)
                     .controlSize(.large)

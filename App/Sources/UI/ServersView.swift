@@ -14,6 +14,7 @@ struct ServersView: View {
     @State private var renaming: ServerProfile?
     @State private var newName = ""
     @State private var removing: ServerProfile?
+    @State private var pendingImport: (incoming: ServerProfile, existing: ServerProfile)?
 
     enum Sheet: Identifiable {
         case install, importKey
@@ -40,21 +41,24 @@ struct ServersView: View {
                         } label: {
                             HStack {
                                 Image(systemName: p.id == activeID ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(.tint)
+                                    .foregroundStyle(Color.accentColor)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text((p.flag.map { $0 + " " } ?? "") + p.title).font(.body.weight(.semibold))
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(Color.primary)
                                     Text(
                                         [p.exitIPv4 ?? L("server.exitUnknown"), p.kinds.joined(separator: " + ")]
                                             .joined(separator: " · ")
                                     )
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(.caption).foregroundStyle(Color.secondary)
                                 }
                                 Spacer()
                                 Button {
                                     sheet = .share(p)
                                 } label: {
                                     Image(systemName: "qrcode")
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 36, height: 36)
+                                        .contentShape(Rectangle())
                                 }.buttonStyle(.borderless)
                             }
                         }
@@ -119,6 +123,26 @@ struct ServersView: View {
             Button(L("done")) { rename() }
         }
         .confirmationDialog(
+            pendingImport.map { String(format: L("key.update.title"), $0.existing.title) } ?? "",
+            isPresented: Binding(get: { pendingImport != nil }, set: { if !$0 { pendingImport = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button(L("key.update")) {
+                if let pair = pendingImport {
+                    pendingImport = nil
+                    commitImport(pair.incoming, updating: pair.existing.id)
+                }
+            }
+            Button(L("key.addAsNew")) {
+                if let pair = pendingImport {
+                    pendingImport = nil
+                    commitImport(pair.incoming, updating: nil)
+                }
+            }
+        } message: {
+            Text(L("key.update.detail"))
+        }
+        .confirmationDialog(
             removing.map { String(format: L("profiles.remove.title"), $0.title) } ?? "",
             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
             titleVisibility: .visible
@@ -134,7 +158,22 @@ struct ServersView: View {
 
     private func added(_ p: ServerProfile) {
         sheet = nil
+        if p.origin == .imported, let old = ProfileStore.shared.existing(for: p) {
+            pendingImport = (p, old)
+            return
+        }
         do { activate(try ProfileStore.shared.upsert(p)) } catch { self.error = error.localizedDescription }
+    }
+    private func commitImport(_ p: ServerProfile, updating targetID: UUID?) {
+        do {
+            let stored =
+                if let targetID {
+                    try ProfileStore.shared.upsert(p, updating: targetID)
+                } else {
+                    try ProfileStore.shared.insertNew(p)
+                }
+            activate(stored)
+        } catch { self.error = error.localizedDescription }
     }
     /// The browser switches pages, website data and tunnel together.
     private func activate(_ p: ServerProfile) {
@@ -589,15 +628,23 @@ enum Settings {
     static var privacyText: String { text(L("privacy.file")) }
     /// The public home of the project; the console command installs from it, never from us.
     static let repository = "https://github.com/viktorvich/ip-browser"
-    /// The installer this app carries, fetched from the repository by its own checksum (a tag named after it): the
-    /// console runs exactly the script the app would have run over SSH, or nothing.
+    /// Prefer the bundled installer's publication. A draft can precede the tag,
+    /// so a 404 selects the installer from the last verified public release.
     static var consoleCommand: String { consoleCommand(for: ServerInstaller.script) }
     static func consoleCommand(for script: Data) -> String {
-        let sum = SHA256.hash(data: script).map { String(format: "%02x", $0) }.joined()
-        let url =
-            "https://raw.githubusercontent.com/viktorvich/ip-browser/installer-\(sum.prefix(12))/Server/install.sh"
-        return
-            "curl -fsSLo ipb.sh \(url) && echo \"\(sum)  ipb.sh\" | sha256sum -c - && $(command -v sudo) bash ipb.sh install"
+        let bundled = SHA256.hash(data: script).map { String(format: "%02x", $0) }.joined()
+        let pin = text("console-installer").trimmingCharacters(in: .whitespacesAndNewlines)
+        let published = pin.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil ? pin : bundled
+        let root = "https://raw.githubusercontent.com/viktorvich/ip-browser"
+        return [
+            "ipb_sha=\(bundled); ipb_fallback=\(published);",
+            "ipb_fetch() { curl -sSLo ipb.sh -w '%{http_code}'",
+            "\"\(root)/installer-$(printf %.12s \"$ipb_sha\")/Server/install.sh\"; };",
+            "ipb_status=$(ipb_fetch) &&",
+            "{ [ \"$ipb_status\" != 404 ] || { ipb_sha=$ipb_fallback; ipb_status=$(ipb_fetch); }; } &&",
+            "[ \"$ipb_status\" = 200 ] && printf '%s  ipb.sh\\n' \"$ipb_sha\" | sha256sum -c - &&",
+            "$(command -v sudo) bash ipb.sh install",
+        ].joined(separator: " ")
     }
     static func text(_ name: String) -> String {
         Bundle.main.url(forResource: name, withExtension: "txt").flatMap {

@@ -38,7 +38,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
     /// ipbrowser://add?... (a key from another device or from the server owner).
     private func open(_ url: URL) {
-        guard url.scheme == "ipbrowser" else { return }
+        guard url.scheme?.lowercased() == "ipbrowser", url.host?.lowercased() == "add" else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.browser?.offerKey(url.absoluteString) }
     }
 }

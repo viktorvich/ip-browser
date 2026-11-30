@@ -1,10 +1,10 @@
-IP Browser — Copyright © 2026 viktorvich. Free software under the GNU Affero General Public License v3.0 or later,
+IPSurf — Copyright © 2026 viktorvich. Free software under the GNU Affero General Public License v3.0 or later,
 WITHOUT ANY WARRANTY. Source code: https://github.com/viktorvich/ip-browser
 
-IP Browser uses these open-source components. Thank you to their authors.
+IPSurf uses these open-source components. Thank you to their authors.
 
 Xray-core 26.11.9 — Mozilla Public License 2.0. Source: https://github.com/XTLS/Xray-core
-  The Covered Software is available in Source Code Form at the address above; IP Browser does not modify it.
+  The Covered Software is available in Source Code Form at the address above; IPSurf does not modify it.
 libXray 26.11.9 — MIT License. Source: https://github.com/XTLS/libXray
 SwiftNIO, SwiftNIO SSH, Swift Crypto, Swift Atomics, Swift Collections, Swift System, Swift ASN.1 — Apache License 2.0.
   Copyright Apple Inc. and the SwiftNIO / Swift Crypto project authors. https://github.com/apple

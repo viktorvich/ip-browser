@@ -15,11 +15,19 @@ enum XrayEngine {
         let kind: String
         let port: Int
     }
-    struct Running {
+    struct Running: Equatable {
+        let id: UUID
         let doors: [Door]
         let user: String
         let password: String
         var authorization: String { "Basic " + Data("\(user):\(password)".utf8).base64EncodedString() }
+
+        init(id: UUID = UUID(), doors: [Door], user: String, password: String) {
+            self.id = id
+            self.doors = doors
+            self.user = user
+            self.password = password
+        }
     }
 
     private static let queue = DispatchQueue(label: "app.ipbrowser.xray")

@@ -1,4 +1,4 @@
-# Submitting IP Browser to the App Store
+# Submitting IPSurf to the App Store
 
 Everything App Store Connect asks for, in the order it asks. The texts are in `metadata/<locale>/`, the review notes
 in `review_notes.txt`, the screenshots are made by `tools/screenshots.sh`.
@@ -7,14 +7,14 @@ in `review_notes.txt`, the screenshots are made by `tools/screenshots.sh`.
 | Field | Value |
 |---|---|
 | Platforms | iOS, iPhone (1.0 is an iPhone app; on an iPad it runs as one) |
-| Name | IP Browser (`metadata/*/name.txt`) |
+| Name | IPSurf (`metadata/*/name.txt`) |
 | Primary language | English (U.S.); Russian as a second localization |
 | Bundle ID | `app.ipbrowser.pos2` — the identifier the app already has; it cannot change later |
 | SKU | `ipbrowser-ios` (record created 21.11.2026, Apple ID 6837805166) |
 | Category | Utilities (secondary: Productivity) |
 
 ## 2. App information
-- **Subtitle, description, keywords, promotional text, release notes**: `metadata/en-US/`, `metadata/ru/` (keywords ≤ 100 bytes).
+- **Subtitle, description, keywords, promotional text, release notes**: `metadata/en-US/`, `metadata/ru/` (name ≤ 30 chars, subtitle ≤ 30 chars, keywords ≤ 100 characters per locale; checked by `tools/ci.sh`).
 - **Support URL / Privacy Policy URL**: `metadata/*/support_url.txt`, `privacy_url.txt` — they point at this repository on
   GitHub and work once it is public.
 - **Age rating**: no objectionable content of its own; **Unrestricted Web Access: Yes** (it is a web browser). App Store
@@ -54,9 +54,14 @@ Apple: [Overview of export compliance](https://developer.apple.com/help/app-stor
 ## 6. Screenshots
 `tools/screenshots.sh <Debug IPBrowser.app> <the review server's key> <dir>` makes iPhone 6.9" (1320×2868)
 screenshots in Russian and English: home, a website, the leak test, servers, «install on my
-server», settings. Use the review server's key (name it in the key, e.g. «My server»): the screenshots show its name and
-the address websites see.
+server», settings. Use a demonstration profile (for example, «My server») with an address suitable for public display.
+For a local screenshot fixture, set `IPB_SCREENSHOT_CA` to its root certificate and pass the fixture URL as the fourth argument.
 
 ## 7. The build
-An App Store build is the same commit as the Ad Hoc build, signed for App Store distribution and uploaded to App Store
-Connect (Transporter or `xcrun altool --upload-app`); then it is chosen for the version and submitted for review.
+An App Store build is archived from a clean tagged/recorded commit with explicit `CURRENT_PROJECT_VERSION` (App Store build number), signed for App Store distribution, and uploaded via App Store Connect (`xcrun altool --upload-app`, Transporter, or the team API uploader). Record a build receipt tying the git commit SHA, `CFBundleShortVersionString`/`CFBundleVersion`, code-signature identity, IPA SHA-256, and ASC build ID before selecting the build for submission.
+
+## 8. Public installer and submission
+Publish the exported source and its installer tag before submitting. `VERIFY_PUBLIC_INSTALLER=1 tools/ci.sh`
+checks that the public tag serves the exact byte sequence bundled in the app. Attach the matching processed build
+and current screenshots. Verify a fresh dedicated test key from a clean app, substitute it in the English review notes
+and submit. Keep the key in App Store Connect, then revoke it after review.

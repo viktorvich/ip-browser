@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: bash -n Server/install.sh Server/test/lifecycle.sh tools/*.sh
+      - run: for script in Server/install.sh Server/test/lifecycle.sh tools/*.sh; do bash -n "$script" || exit; done
       - run: shellcheck -x Server/install.sh Server/test/lifecycle.sh tools/*.sh
   app:
     name: App build and unit tests

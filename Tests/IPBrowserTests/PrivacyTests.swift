@@ -23,12 +23,15 @@ final class PrivacyTests: XCTestCase {
         XCTAssertTrue(shared.contains("1.0.0 (22) · Xray 26.11.9"), "version numbers are not addresses")
     }
 
-    func testConsoleRunsExactlyTheBundledInstaller() {
+    func testConsoleChecksTheBundledAndPublishedInstallers() {
         let script = Data("#!/bin/bash\necho hello\n".utf8)
         let sum = SHA256.hash(data: script).map { String(format: "%02x", $0) }.joined()
         let command = Settings.consoleCommand(for: script)
-        XCTAssertTrue(command.contains("/installer-\(sum.prefix(12))/Server/install.sh"))
-        XCTAssertTrue(command.contains("echo \"\(sum)  ipb.sh\" | sha256sum -c -"))
+        let published = Settings.text("console-installer").trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(published.count, 64)
+        XCTAssertTrue(command.contains("ipb_sha=\(sum); ipb_fallback=\(published);"))
+        XCTAssertTrue(command.contains("\"$ipb_status\" != 404"))
+        XCTAssertTrue(command.contains("sha256sum -c - &&"))
         XCTAssertFalse(command.contains("/main/"), "never a moving branch")
         XCTAssertFalse(Settings.consoleCommand.isEmpty)
     }

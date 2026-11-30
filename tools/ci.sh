@@ -5,15 +5,40 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-bash -n Server/install.sh Server/test/lifecycle.sh tools/*.sh
+for script in Server/install.sh Server/test/lifecycle.sh tools/*.sh; do bash -n "$script"; done
 if command -v shellcheck >/dev/null; then shellcheck -x Server/install.sh Server/test/lifecycle.sh tools/*.sh; fi
-# The console command in the docs fetches exactly this installer: its checksum and the tag named after it.
-SUM=$(shasum -a 256 Server/install.sh 2>/dev/null || sha256sum Server/install.sh); SUM=${SUM%% *}
+# The documentation and app must agree on the installer shipped by this
+# revision. Draft apps may fall back to the last published revision on a 404.
+PUBLIC_SUM=$(cat App/Resources/console-installer.txt)
+[[ "$PUBLIC_SUM" =~ ^[a-f0-9]{64}$ ]]
+SUM=$(shasum -a 256 Server/install.sh 2>/dev/null || sha256sum Server/install.sh)
+source_sum=${SUM%% *}
 for doc in README.md README.ru.md docs/SERVER.md; do
-  if ! grep -q "installer-${SUM:0:12}/Server/install.sh" "$doc" || ! grep -q "$SUM  ipb.sh" "$doc"; then
-    echo "$doc: the console command does not match Server/install.sh (sha256 $SUM)" >&2; exit 1
+  if ! grep -q "installer-${source_sum:0:12}/Server/install.sh" "$doc" || ! grep -q "$source_sum  ipb.sh" "$doc"; then
+    echo "$doc: the console command must pin this revision's installer ($source_sum)" >&2
+    exit 1
   fi
 done
+echo "Installer source sha256: $source_sum"
+if [ "${VERIFY_PUBLIC_INSTALLER:-0}" = 1 ]; then
+  installer_url="https://raw.githubusercontent.com/viktorvich/ip-browser/installer-${source_sum:0:12}/Server/install.sh"
+  published_sum=$(curl -fsSL --max-time 30 "$installer_url" | shasum -a 256)
+  [ "${published_sum%% *}" = "$source_sum" ] || { echo "Published installer content mismatch" >&2; exit 1; }
+fi
+# App Store Connect metadata length checks (name <= 30, subtitle <= 30, keywords <= 100 characters).
+python3 - <<'PY'
+from pathlib import Path
+import sys
+for loc in sorted(Path("AppStore/metadata").iterdir()):
+    if not loc.is_dir(): continue
+    for field, limit in [("name.txt", 30), ("subtitle.txt", 30), ("keywords.txt", 100)]:
+        p = loc / field
+        if p.exists():
+            text = p.read_text(encoding="utf-8").strip()
+            if len(text) > limit:
+                print(f"{p}: {len(text)} chars exceeds {limit}", file=sys.stderr)
+                sys.exit(1)
+PY
 [ -d Vendor/LibXray.xcframework ] || tools/build-libxray.sh
 xcodegen generate --quiet
 tools/pin-packages.sh

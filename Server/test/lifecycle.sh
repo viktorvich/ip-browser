@@ -77,8 +77,10 @@ if [ "$MODE" = upgrade ]; then
     printf '%s\n' "$PW" | runuser -u admin1 -- sudo -S -p '' bash "$f" "$@"; local rc=$?
     rm -f "$f"; return $rc
   }
-  as_app "$OLD" install --device phone-old --pubkey "$(cat /root/old.pub)" --endpoint 127.0.0.1 > /root/old1.log 2>&1
-  as_app "$OLD" install --device phone-other --pubkey "$(cat /root/other.pub)" --endpoint 127.0.0.1 > /root/old2.log 2>&1
+  as_app "$OLD" install --device phone-old --pubkey "$(cat /root/old.pub)" --endpoint 127.0.0.1 > /root/old1.log 2>&1 || { say "the first legacy install failed"; exit 1; }
+  as_app "$OLD" install --device phone-other --pubkey "$(cat /root/other.pub)" --endpoint 127.0.0.1 > /root/old2.log 2>&1 || { say "the second legacy install failed"; exit 1; }
+  other_key_expected=0
+  if grep -qF "$(blob other) ip-browser:phone-other" "$K"; then other_key_expected=1; fi
   say "older installer: two phones installed, app keys: $(grep -c 'ip-browser' "$K")"
   as_app "$NEW" install --device phone-new --pubkey "$(cat /root/new.pub)" --endpoint 127.0.0.1 \
     --retire-device phone-old --retire-key "$(blob old)" > /root/install.log 2>&1
@@ -89,6 +91,7 @@ else
 fi
 say "install rc=$RC, warnings: $(grep '^@@warn' /root/install.log | cut -d' ' -f2 | tr '\n' ' ')"
 expect "install succeeded" is "$RC" 0
+[ "$RC" -eq 0 ] || exit 1
 say "after install: $(rule "$K"); this phone's key: $(grep -cF "$(blob new) ip-browser:phone-new" "$K"); its replaced key: $(grep -cF "$(blob old)" "$K")"
 expect "every app key belongs to a device and runs one command" is "$(rule "$K")" "keys of no device: 0, keys that may run any command: 0"
 expect "this phone's key is there" is "$(grep -cF "$(blob new) ip-browser:phone-new" "$K")" 1
@@ -101,6 +104,27 @@ manage() { ssh -o LogLevel=ERROR -o BatchMode=yes -o StrictHostKeyChecking=accep
 r() { grep -E '^@@(result|error)' | head -1 | cut -c3-; }
 say "devices: $(manage list-devices | r)"
 expect "this phone manages the server" grep -q '^@@result {"devices"' < <(manage list-devices)
+keys_stamp=$(stat -c '%i:%y' /etc/ip-browser/added.keys)
+manage status >/dev/null
+manage list-devices >/dev/null
+expect "status and list leave device and key state untouched" is "$(stat -c '%i:%y' /etc/ip-browser/added.keys)" "$keys_stamp"
+
+config_digest=$(sha256sum /etc/ip-browser/hysteria.yaml /etc/ip-browser/xray.json /etc/ip-browser/Caddyfile "$K")
+ports_before_failure=$(ufw show added | sort)
+# Invalid management input fails after the services have started and before new access is returned.
+if [ "$MODE" = upgrade ]; then
+  as_app "$NEW" install --device failed-setup --pubkey malformed-fixture --endpoint 127.0.0.1 > /root/rollback.log 2>&1
+else
+  bash "$NEW" install --device failed-setup --pubkey malformed-fixture --endpoint 127.0.0.1 > /root/rollback.log 2>&1
+fi
+rollback_rc=$?
+expect "failed reinstall is refused" is "$rollback_rc" 1
+expect "late install failure restores the preimage" grep -q '^@@warn install_restored' /root/rollback.log
+expect "rollback restores active configs and management keys" is "$(sha256sum /etc/ip-browser/hysteria.yaml /etc/ip-browser/xray.json /etc/ip-browser/Caddyfile "$K")" "$config_digest"
+expect "rollback restores firewall rules" is "$(ufw show added | sort)" "$ports_before_failure"
+expect "failed device does not exist" test ! -e /etc/ip-browser/devices/failed-setup.hy
+expect "working phone still has its tunnel after rollback" is "$(tunnel phone-new)" works
+
 say "add a guest: $(manage add-device --device guest | r | cut -c1-40)…; revoke it: $(manage revoke-device --device guest | r)"
 say "web front after add/revoke on a HOP-only server: $(systemctl is-active ip-browser-web)/$(systemctl is-enabled ip-browser-web 2>/dev/null)"
 say "the app key asks for a shell: $(ssh -o LogLevel=ERROR -o BatchMode=yes -o UserKnownHostsFile=/root/kh -i /root/new "$ADMIN@127.0.0.1" id 2>&1 | head -1)"
@@ -108,7 +132,7 @@ expect "the app key gets no shell" is "$(ssh -o LogLevel=ERROR -o BatchMode=yes 
 
 if [ "$MODE" = upgrade ]; then
   say "the other phone (installed with the older version): key $(grep -cF "$(blob other)" "$K"), tunnel $(tunnel phone-other)"
-  expect "the older phone's unlinked key is gone" is "$(grep -cF "$(blob other)" "$K")" 0
+  expect "the other phone's key follows its device binding" is "$(grep -cF "$(blob other)" "$K")" "$other_key_expected"
   expect "the older phone's tunnel still works" is "$(tunnel phone-other)" works
   say "revoke the other phone: $(manage revoke-device --device phone-other | r); its key $(grep -cF "$(blob other)" "$K"), this phone's key $(grep -cF "$(blob new)" "$K"); $(rule "$K")"
   expect "the revoked phone has no key" is "$(grep -cF "$(blob other)" "$K")" 0

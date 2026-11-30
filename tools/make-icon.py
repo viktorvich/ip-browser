@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""IP Browser icon: a globe on a deep blue field with a single bright exit point. Reproducible (Pillow)."""
+"""Render the original globe icon as a standalone PNG."""
 from PIL import Image, ImageDraw
 from pathlib import Path
-import json
+import argparse
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("output", type=Path, help="Destination PNG for the original icon")
+output = parser.parse_args().output
 
 S = 3
 img = Image.new('RGB', (1024 * S, 1024 * S), '#0b1f4d')
@@ -18,8 +22,5 @@ d.arc(b((170, 384, 854, 724)), 0, 180, fill=ink, width=20 * S)
 d.ellipse(b((700, 160, 900, 360)), fill='#0b1f4d')
 d.ellipse(b((728, 188, 872, 332)), outline='#ffffff', width=18 * S)
 d.ellipse(b((768, 228, 832, 292)), fill='#ffffff')
-out = Path(__file__).resolve().parent.parent / 'App/Assets.xcassets/AppIcon.appiconset'
-out.mkdir(parents=True, exist_ok=True)
-img.resize((1024, 1024), Image.Resampling.LANCZOS).save(out / 'AppIcon.png')
-(out / 'Contents.json').write_text(json.dumps({'images': [{'filename': 'AppIcon.png', 'idiom': 'universal', 'platform': 'ios', 'size': '1024x1024'}], 'info': {'author': 'xcode', 'version': 1}}, indent=2) + '\n')
-(out.parent / 'Contents.json').write_text('{"info":{"author":"xcode","version":1}}\n')
+output.parent.mkdir(parents=True, exist_ok=True)
+img.resize((1024, 1024), Image.Resampling.LANCZOS).save(output)

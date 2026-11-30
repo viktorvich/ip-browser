@@ -3,9 +3,7 @@ import UIKit
 import WebKit
 import os
 
-/// The browser: profiles on top (one per server, each a separate browser), tabs of WebKit
-/// pages, a start page with favourites, an address bar with the tunnel's state as its
-/// shield, and a toolbar. Servers, protection and the rest live in Settings.
+/// The browser hosts the active profile's page or start screen above its navigation dock.
 final class BrowserController: UIViewController, UITextFieldDelegate {
     static let log = Logger(subsystem: "app.ipbrowser", category: "browser")
     /// One persistent website store per profile, made once per app run with that profile's
@@ -17,18 +15,38 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             ? UIColor(red: 0.35, green: 0.62, blue: 1, alpha: 1) : UIColor(red: 0.05, green: 0.36, blue: 0.86, alpha: 1)
     }
     let content = UIView()
-    let address = UITextField()
-    let statusButton = UIButton(type: .system)
-    let banner = UIButton(type: .system)
+    let statusArea = UIView()
+    lazy var contentAtRest = if #available(iOS 26.0, *) {
+        content.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+    } else {
+        content.bottomAnchor.constraint(equalTo: chrome.topAnchor)
+    }
+    lazy var contentAtKeyboard = content.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
+    lazy var chrome = BrowserChromeView(accent: accent)
+    var address: UITextField { chrome.address }
     let progress = UIProgressView(progressViewStyle: .bar)
-    let toolbar = UIStackView()
-    let menuButton = UIButton(type: .system)
     let startModel = StartPageModel()
     lazy var startHost = UIHostingController(rootView: StartPageView(model: startModel, library: BrowserLibrary.shared))
-    let barModel = ProfileBarModel()
-    lazy var barHost = UIHostingController(rootView: ProfileBar(model: barModel))
-    var barShown: NSLayoutConstraint?
-    var barHidden: NSLayoutConstraint?
+    var chromeScroll = ChromeScroll()
+    var pagePanStartedAt: TimeInterval = 0
+    var pageColorObservation: NSKeyValueObservation?
+    lazy var pagePan = makePagePan()
+    var editingAddress = false
+    var keyboardVisible = false
+    var findNavigatorVisible = false
+    var findVisibilityTimer: Timer?
+    lazy var contentAtScreenEdge = content.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+    var pageDialog: PageDialog?
+    var completedDownloads: [DownloadEntry] = []
+    var shareRetry: DispatchWorkItem?
+    var currentStatusSymbol = "shield.lefthalf.filled"
+    var currentStatusColor: UIColor = .systemOrange
+    var pageStatusBarStyle: UIStatusBarStyle = .default
+    var statusSamplePending = false
+    var restingDockInset: CGFloat = 0
+    lazy var chromeAtRest = chrome.rows.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -6)
+    lazy var chromeAtCompact = chrome.rows.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -8)
+    lazy var chromeAtKeyboard = chrome.rows.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -7)
     var session: ProfileSession?
     var rules: WKContentRuleList?
     /// Tabs brought back from a profile's saved state: their address loads when the tab is shown.
@@ -40,15 +58,24 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         set { session?.tabs = newValue }
     }
     var observation: NSKeyValueObservation?
+    var loadingObservation: NSKeyValueObservation?
     var pendingTarget: URL?
     /// The route was open at the last render (to notice the moment it opens).
     var wasReady = false
+    struct DownloadEntry {
+        let sessionID: UUID
+        let directory: URL
+        let fileURL: URL
+    }
+
     let uploads = UploadPicker()
-    var downloads: [WKDownload: URL] = [:]
+    var downloads: [WKDownload: DownloadEntry] = [:]
+    var downloadSessions: [ObjectIdentifier: UUID] = [:]
     var strict: Bool { UserDefaults.standard.bool(forKey: "strictMode") || Shield.webTransportLeaks }
     var ready: Bool { TunnelController.shared.isOpen }
     #if DEBUG
     var shieldOn: Bool { !ProcessInfo.processInfo.arguments.contains("-shieldoff") }
+    var labChromeActive = false
     #else
     let shieldOn = true
     #endif
@@ -73,14 +100,23 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         guard zone != appliedZone else { return }
         appliedZone = zone
         Shield.install(into: c.userContentController, zone: zone)
-        if ready { for w in tabs where w.url != nil && w.url?.host != "selftest.ipbrowser.invalid" { w.reload() } }
-        refreshBar()
+        PageScrollObserver.install(in: c.userContentController, owner: self)
+        if ready {
+            for w in tabs where w.url != nil && w.url?.host != "selftest.ipbrowser.invalid" {
+                performNavigation(in: w) { w.reload() }
+            }
+        }
+        updateChromeMetadata()
     }
     var startVisible: Bool { !startHost.view.isHidden }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         buildInterface()
+        setupChromeObservers()
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.presentCompletedDownload() }
         wireStartPage()
         TunnelController.shared.onChange.append { [weak self] state in self?.render(state) }
         let center = NotificationCenter.default
@@ -98,127 +134,90 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         render(TunnelController.shared.state)
     }
 
+    override var preferredStatusBarStyle: UIStatusBarStyle { pageStatusBarStyle }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        chromeAtCompact.constant = -max(8, view.safeAreaInsets.bottom / 2)
+        requestStatusBarContrast()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updatePageViewport()
+    }
+
     // MARK: interface
 
     func buildInterface() {
         view.backgroundColor = .systemBackground
-        address.borderStyle = .none
-        address.font = .systemFont(ofSize: 16)
-        address.placeholder = L("address.placeholder")
-        address.keyboardType = .webSearch
-        address.returnKeyType = .go
-        address.autocapitalizationType = .none
-        address.autocorrectionType = .no
-        address.clearButtonMode = .whileEditing
+        content.clipsToBounds = true
+        statusArea.isUserInteractionEnabled = false
         address.delegate = self
-        address.backgroundColor = .secondarySystemBackground
-        address.layer.cornerRadius = 14
-        address.accessibilityIdentifier = "addressField"
-        statusButton.addTarget(self, action: #selector(showConnection), for: .touchUpInside)
-        statusButton.accessibilityIdentifier = "exitChip"
-        statusButton.accessibilityLabel = L("connection.title")
-        address.leftView = padded(statusButton, width: 44)
-        address.leftViewMode = .always
-        address.rightView = padded(icon("arrow.clockwise", L("reload"), #selector(reloadPage)), width: 44)
-        address.rightViewMode = .unlessEditing
-
-        menuButton.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
-        menuButton.tintColor = accent
-        menuButton.accessibilityLabel = L("menu")
-        menuButton.showsMenuAsPrimaryAction = true
-        menuButton.menu = UIMenu(children: [
+        chrome.revealButton.addTarget(self, action: #selector(expandChrome), for: .touchUpInside)
+        for direction in [UISwipeGestureRecognizer.Direction.down, .up] {
+            let swipe = UISwipeGestureRecognizer(target: self, action: #selector(handleDockSwipe(_:)))
+            swipe.direction = direction
+            chrome.addGestureRecognizer(swipe)
+        }
+        chrome.cancelButton.addTarget(self, action: #selector(cancelAddressEditing), for: .touchUpInside)
+        chrome.reloadButton.addTarget(self, action: #selector(reloadPage), for: .touchUpInside)
+        chrome.statusButton.addTarget(self, action: #selector(showConnection), for: .touchUpInside)
+        chrome.banner.addTarget(self, action: #selector(showConnection), for: .touchUpInside)
+        chrome.backButton.addTarget(self, action: #selector(back), for: .touchUpInside)
+        chrome.forwardButton.addTarget(self, action: #selector(forward), for: .touchUpInside)
+        chrome.tabsButton.addTarget(self, action: #selector(showTabs), for: .touchUpInside)
+        chrome.menuButton.showsMenuAsPrimaryAction = true
+        chrome.menuButton.menu = UIMenu(children: [
             UIDeferredMenuElement.uncached { [weak self] done in done(self?.menuItems() ?? []) }
         ])
-        menuButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
-        toolbar.axis = .horizontal
-        toolbar.distribution = .equalSpacing
-        for b in [
-            icon("chevron.backward", L("back"), #selector(back)),
-            icon("chevron.forward", L("forward"), #selector(forward)),
-            icon("book", L("library.title"), #selector(showLibrary)),
-            icon("square.on.square", L("tabs"), #selector(showTabs)),
-            menuButton,
-        ] { toolbar.addArrangedSubview(b) }
-
-        var bc = UIButton.Configuration.plain()
-        bc.contentInsets = .init(top: 4, leading: 12, bottom: 4, trailing: 12)
-        banner.configuration = bc
-        banner.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        banner.backgroundColor = .secondarySystemBackground
-        banner.layer.cornerRadius = 13
-        banner.addTarget(self, action: #selector(showConnection), for: .touchUpInside)
-        banner.isHidden = true
-        banner.accessibilityIdentifier = "tunnelBanner"
-
-        addChild(barHost)
-        barHost.view.backgroundColor = .systemBackground
-        for v in [content, progress, address, toolbar, banner, barHost.view!] as [UIView] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(v)
+        for button in [chrome.profileButton, chrome.compactProfileButton] {
+            button.menu = UIMenu(children: [
+                UIDeferredMenuElement.uncached { [weak self] done in done(self?.profileMenuItems() ?? []) }
+            ])
         }
-        barHost.didMove(toParent: self)
-        barShown = content.topAnchor.constraint(equalTo: barHost.view.bottomAnchor)
-        barHidden = content.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor)
+
+        let safe = view.safeAreaLayoutGuide
+        for child in [statusArea, content, progress, chrome] as [UIView] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(child)
+        }
+        let dockWidth = chrome.rows.widthAnchor.constraint(equalTo: safe.widthAnchor, constant: -24)
+        dockWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            barHost.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            barHost.view.heightAnchor.constraint(equalToConstant: 44),
-            barHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            barHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            contentAtRest,
+            statusArea.topAnchor.constraint(equalTo: view.topAnchor),
+            statusArea.bottomAnchor.constraint(equalTo: safe.topAnchor),
+            statusArea.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            statusArea.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            content.topAnchor.constraint(equalTo: safe.topAnchor),
             content.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             content.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            content.bottomAnchor.constraint(equalTo: address.topAnchor, constant: -8),
-            progress.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            progress.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            progress.topAnchor.constraint(equalTo: content.topAnchor),
-            banner.topAnchor.constraint(equalTo: content.topAnchor, constant: 6),
-            banner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            banner.heightAnchor.constraint(equalToConstant: 26),
-            address.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
-            address.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-            address.heightAnchor.constraint(equalToConstant: 46),
-            address.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -4),
-            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 22),
-            toolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -22),
-            toolbar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
-            toolbar.heightAnchor.constraint(equalToConstant: 44),
+            progress.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            progress.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            progress.topAnchor.constraint(equalTo: safe.topAnchor),
+            chrome.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            chrome.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            chrome.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            chrome.rows.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
+            chrome.rows.leadingAnchor.constraint(greaterThanOrEqualTo: safe.leadingAnchor, constant: 12),
+            chrome.rows.widthAnchor.constraint(lessThanOrEqualToConstant: 540),
+            dockWidth,
+            chromeAtRest,
         ])
+
         addChild(startHost)
         startHost.view.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(startHost.view)
         NSLayoutConstraint.activate([
-            startHost.view.topAnchor.constraint(equalTo: content.topAnchor),
-            startHost.view.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            startHost.view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            startHost.view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            startHost.view.topAnchor.constraint(equalTo: safe.topAnchor),
+            startHost.view.bottomAnchor.constraint(equalTo: chrome.topAnchor),
+            startHost.view.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            startHost.view.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
         ])
         startHost.didMove(toParent: self)
-        barHidden?.isActive = true
-        barHost.view.isHidden = true
         progress.isHidden = true
-    }
-
-    /// A side view of the address field: the button centred in a fixed box (UITextField
-    /// otherwise sizes it to the bare symbol and the text touches it).
-    func padded(_ button: UIButton, width: CGFloat) -> UIView {
-        let box = UIView(frame: CGRect(x: 0, y: 0, width: width, height: 44))
-        button.translatesAutoresizingMaskIntoConstraints = false
-        box.addSubview(button)
-        NSLayoutConstraint.activate([
-            button.centerXAnchor.constraint(equalTo: box.centerXAnchor),
-            button.centerYAnchor.constraint(equalTo: box.centerYAnchor),
-            box.widthAnchor.constraint(equalToConstant: width), box.heightAnchor.constraint(equalToConstant: 44),
-        ])
-        return box
-    }
-
-    func icon(_ symbol: String, _ title: String, _ action: Selector) -> UIButton {
-        let b = UIButton(type: .system)
-        b.setImage(UIImage(systemName: symbol), for: .normal)
-        b.tintColor = accent
-        b.accessibilityLabel = title
-        b.addTarget(self, action: action, for: .touchUpInside)
-        b.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
-        return b
+        updateChromeMetadata()
     }
 
     func wireStartPage() {
@@ -226,31 +225,16 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         startModel.install = { [weak self] in self?.presentInstall() }
         startModel.haveKey = { [weak self] in self?.presentImport() }
         startModel.servers = { [weak self] in self?.showServers() }
-        barModel.select = { [weak self] id in
-            if id == self?.session?.profile { self?.showConnection() } else { self?.switchProfile(to: id) }
-        }
-        barModel.install = { [weak self] in self?.presentInstall() }
-        barModel.haveKey = { [weak self] in self?.presentImport() }
-        barModel.manage = { [weak self] in self?.showServers() }
-        barModel.duplicate = { [weak self] id in
-            do {
-                let copy = try ProfileStore.shared.duplicate(id)
-                self?.switchProfile(to: copy.id)
-            } catch {
-                let alert = UIAlertController(title: L("error.title"), message: error.localizedDescription, preferredStyle: .alert)
-                alert.addAction(UIAlertAction(title: "OK", style: .default))
-                self?.present(alert, animated: true)
-            }
-        }
         startModel.acceptExit = { ip in TunnelController.shared.acceptExit(ip) }
-        startModel.retry = { TunnelController.shared.restartCore() }
+        startModel.retry = { TunnelController.shared.retryConnection() }
     }
 
     func render(_ state: TunnelController.State) {
+        let tunnel = TunnelController.shared
         let name = ProfileStore.shared.active?.title ?? ""
         var symbol = "shield.lefthalf.filled"
         var color = UIColor.systemOrange
-        var bannerText: String? = L("chip.reconnecting")
+        var bannerText: String?
         switch state {
         case .noProfile:
             startModel.status = .noServer
@@ -258,14 +242,15 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             color = .secondaryLabel
             bannerText = L("chip.noServer")
         case .starting, .reconnecting:
-            if TunnelController.shared.offline {
+            bannerText = tunnel.verificationTitle
+            if tunnel.offline {
                 startModel.status = .offline(server: name)
-                bannerText = L("chip.offline")
             } else {
-                let diagnosis = TunnelController.shared.diagnosis
-                startModel.status = .connecting(server: name, diagnosis: diagnosis)
-                // After 20 s without the server, a page says so and why (one tap shows the details).
-                if diagnosis != nil { bannerText = L("chip.noRoute") }
+                let diagnosis = tunnel.diagnosis
+                let title = tunnel.isOpen || diagnosis != nil
+                    ? tunnel.verificationTitle : String(format: L("start.connecting"), name)
+                let detail = diagnosis ?? (tunnel.isOpen ? "" : L(pendingTarget == nil ? "home.connecting" : "home.pending"))
+                startModel.status = .connecting(title: title, detail: detail)
             }
         case .verified(let ip):
             applyRegion()
@@ -284,12 +269,19 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             color = .systemRed
             bannerText = L("chip.failed")
         }
-        startModel.pending = pendingTarget
-        statusButton.setImage(UIImage(systemName: symbol), for: .normal)
-        statusButton.tintColor = color
-        banner.setTitle(bannerText, for: .normal)
-        banner.setTitleColor(color, for: .normal)
-        banner.isHidden = bannerText == nil || startVisible
+        currentStatusSymbol = symbol
+        currentStatusColor = color
+        if startVisible { bannerText = nil }
+        #if DEBUG
+        if labChromeActive {
+            bannerText = nil
+            currentStatusSymbol = "checkmark.shield.fill"
+            currentStatusColor = .systemGreen
+        }
+        #endif
+        chrome.setWarning(bannerText, color: color)
+        updateChromeMetadata()
+        syncChromeLayout(animated: false)
         // (navigate → showWeb → render: wasReady is updated first, so this runs once per opening)
         let opened = ready && !wasReady
         wasReady = ready
@@ -302,36 +294,39 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         else if opened, let w = webView, !w.isLoading, let u = restoring[ObjectIdentifier(w)] {
             navigate(u)
         }
-        refreshBar()
     }
 
-    /// The profile bar: every server as a profile, the active one with the tunnel's state.
-    func refreshBar() {
-        let profiles = ProfileStore.shared.profiles
-        let items = profiles.map { ProfileBarModel.Item(id: $0.id, title: $0.title, flag: $0.flag) }
-        if barModel.items != items { barModel.items = items }
-        if barModel.active != session?.profile { barModel.active = session?.profile }
-        let dot: ProfileBarModel.Dot
-        switch TunnelController.shared.state {
-        case .verified: dot = .ok
-        case .mismatch, .failed: dot = .bad
-        default: dot = .wait
-        }
-        if barModel.dot != dot { barModel.dot = dot }
-        let show = !profiles.isEmpty
-        if barShown?.isActive != show || barHidden?.isActive == show {
-            barShown?.isActive = false
-            barHidden?.isActive = false
-            (show ? barShown : barHidden)?.isActive = true
-            barHost.view.isHidden = !show
-        }
-    }
-
-    /// A server added from the start page or the profile bar: store it and switch to it.
+    /// Store a server added from the start page or the profile menu, then switch to it.
+    /// Imported keys matching an existing profile ask whether to update it or add a new profile.
     func added(_ profile: ServerProfile) {
-        dismiss(animated: true)
-        guard let stored = try? ProfileStore.shared.upsert(profile) else { return }
-        use(stored.id)
+        let apply = { [weak self] in
+            guard let self else { return }
+            if profile.origin == .imported, let old = ProfileStore.shared.existing(for: profile) {
+                let a = UIAlertController(
+                    title: String(format: L("key.update.title"), old.title),
+                    message: L("key.update.detail"), preferredStyle: .alert)
+                a.addAction(UIAlertAction(title: L("cancel"), style: .cancel))
+                a.addAction(
+                    UIAlertAction(title: L("key.update"), style: .default) { [weak self] _ in
+                        guard let stored = try? ProfileStore.shared.upsert(profile, updating: old.id) else { return }
+                        self?.use(stored.id)
+                    })
+                a.addAction(
+                    UIAlertAction(title: L("key.addAsNew"), style: .default) { [weak self] _ in
+                        guard let stored = try? ProfileStore.shared.insertNew(profile) else { return }
+                        self?.use(stored.id)
+                    })
+                self.present(a, animated: true)
+                return
+            }
+            guard let stored = try? ProfileStore.shared.upsert(profile) else { return }
+            self.use(stored.id)
+        }
+        if presentedViewController != nil {
+            dismiss(animated: true, completion: apply)
+        } else {
+            apply()
+        }
     }
 
     /// Make a profile the active one. The active profile updated with a new key (same exit,
@@ -369,6 +364,7 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
                 return
             }
             self.rules = list
+            self.purgePendingStores()
             self.switchProfile(to: ProfileStore.shared.active?.id, force: true)
             if ProcessInfo.processInfo.arguments.contains("-selftest") { self.pendingSelfTest = true }
             #if DEBUG
@@ -402,8 +398,10 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
     }
 
     func switchTo(_ w: WKWebView) {
+        stopObservingPage()
         webView?.removeFromSuperview()
         observation = nil
+        loadingObservation = nil
         webView = w
         w.translatesAutoresizingMaskIntoConstraints = false
         content.insertSubview(w, at: 0)
@@ -413,11 +411,16 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             w.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             w.trailingAnchor.constraint(equalTo: content.trailingAnchor),
         ])
-        observation = w.observe(\.estimatedProgress, options: [.new]) { [weak self] w, _ in
+        resetChrome(animated: false)
+        observeActivePage(w)
+        let syncProgress: (WKWebView) -> Void = { [weak self] w in
             guard let self else { return }
             self.progress.progress = Float(w.estimatedProgress)
-            self.progress.isHidden = !w.isLoading || self.startVisible
+            self.progress.isHidden = !w.isLoading || w.estimatedProgress >= 1.0 || self.startVisible
         }
+        observation = w.observe(\.estimatedProgress, options: [.new]) { w, _ in syncProgress(w) }
+        loadingObservation = w.observe(\.isLoading, options: [.new]) { w, _ in syncProgress(w) }
+        syncProgress(w)
         pendingTarget = nil
         if let u = restoring[ObjectIdentifier(w)] {  // now, or once the tunnel is open
             if w.isLoading {
@@ -432,18 +435,28 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             showWeb()
             address.text = shownAddress(w.url)
         }
+        updateChromeMetadata()
+        view.layoutIfNeeded()
+        updatePageViewport()
     }
 
     func showStart() {
         startHost.view.isHidden = false
         webView?.isHidden = true
+        updatePageCanvas()
         progress.isHidden = true
-        if !address.isFirstResponder { address.text = "" }
+        if !address.isFirstResponder {
+            address.text = nil
+            address.setNeedsLayout()
+        }
+        resetChrome(animated: false)
         render(TunnelController.shared.state)
     }
     func showWeb() {
         startHost.view.isHidden = true
         webView?.isHidden = false
+        updatePageCanvas()
+        syncChromeLayout(animated: false)
         render(TunnelController.shared.state)
     }
 
@@ -452,8 +465,14 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
     func navigate(_ url: URL) {
         guard ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { return }
         view.endEditing(true)
+        resetChrome(animated: true)
         address.text = shownAddress(url)
+        updateChromeMetadata()
         guard ready, let w = webView else {
+            if let w = webView {
+                session?.navigation(for: w)?.replace(with: nil)
+                w.stopLoading()
+            }
             pendingTarget = url
             showStart()
             return
@@ -462,7 +481,7 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         // A tab being restored keeps its address until the page has really arrived
         // (didCommit): a failed attempt is tried again, never lost.
         if restoring[ObjectIdentifier(w)] != url { restoring[ObjectIdentifier(w)] = nil }
-        w.load(URLRequest(url: url))
+        performNavigation(in: w) { w.load(URLRequest(url: url)) }
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
@@ -478,29 +497,52 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         return true
     }
     func textFieldDidBeginEditing(_ textField: UITextField) {
+        editingAddress = true
+        chromeScroll.endPan()
+        syncChromeLayout(animated: false)
         textField.text =
             startVisible
             ? "" : webView?.url.flatMap { shownAddress($0) == L("selftest") ? nil : editableAddress($0) } ?? ""
         DispatchQueue.main.async { textField.selectAll(nil) }
     }
     func textFieldDidEndEditing(_ textField: UITextField) {
-        if startVisible { textField.text = "" } else { textField.text = shownAddress(webView?.url) }
+        editingAddress = false
+        syncChromeLayout(animated: false)
+        if startVisible { textField.text = nil } else { textField.text = shownAddress(webView?.url) }
+    }
+
+    @objc func cancelAddressEditing() {
+        address.resignFirstResponder()
     }
 
     @objc func showHome() {
         pendingTarget = nil
-        webView?.stopLoading()
+        if let w = webView {
+            session?.navigation(for: w)?.replace(with: nil)
+            w.stopLoading()
+        }
         view.endEditing(true)
         showStart()
     }
-    @objc func back() { if startVisible, webView?.url != nil { showWeb() } else { webView?.goBack() } }
-    @objc func forward() { webView?.goForward() }
+    @objc func back() {
+        guard let w = webView else { return }
+        if startVisible, w.url != nil { showWeb() } else { performNavigation(in: w) { w.goBack() } }
+    }
+    @objc func forward() {
+        guard let w = webView else { return }
+        performNavigation(in: w) { w.goForward() }
+    }
     @objc func reloadPage() {
         if startVisible {
             TunnelController.shared.check(reason: "manual")
             return
         }
-        if let w = webView, let failed = restoring[ObjectIdentifier(w)] { navigate(failed) } else { webView?.reload() }
+        guard let w = webView else { return }
+        if let failed = restoring[ObjectIdentifier(w)] {
+            navigate(failed)
+        } else {
+            performNavigation(in: w) { w.reload() }
+        }
     }
 
     func newTab() {
@@ -526,7 +568,7 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             + "&pname=\((ProfileStore.shared.active?.title ?? "").addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")"
             + "&exit=\(ProfileStore.shared.active?.exitIPv4 ?? "")"
             + "&lang=\(Bundle.main.preferredLocalizations.first?.hasPrefix("ru") == true ? "ru" : "en")"
-        w.loadHTMLString(html, baseURL: URL(string: "https://selftest.ipbrowser.invalid/" + facts)!)
+        performNavigation(in: w) { w.loadHTMLString(html, baseURL: URL(string: "https://selftest.ipbrowser.invalid/" + facts)!) }
         address.text = L("selftest")
         guard report else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
@@ -580,8 +622,7 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             },
             onClose: { [weak self] id in self?.closeTab(id) },
             onNew: { [weak self] in
-                self?.dismiss(animated: true)
-                self?.newTab()
+                self?.dismiss(animated: true) { self?.newTab() }
             },
             onDone: { [weak self] in self?.dismiss(animated: true) })
         let host = UIHostingController(rootView: view)
@@ -592,7 +633,9 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
     func closeTab(_ id: ObjectIdentifier) {
         guard let i = tabs.firstIndex(where: { ObjectIdentifier($0) == id }) else { return }
         let w = tabs.remove(at: i)
+        uploads.cancel(webView: w)
         restoring[ObjectIdentifier(w)] = nil
+        session?.navigations[ObjectIdentifier(w)] = nil
         w.stopLoading()
         w.removeFromSuperview()
         if tabs.isEmpty { newTab() } else if w === webView { switchTo(tabs[max(0, i - 1)]) }
@@ -629,7 +672,7 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
                         },
                         UIAction(title: L("find"), image: UIImage(systemName: "doc.text.magnifyingglass")) {
                             [weak self] _ in
-                            self?.webView?.findInteraction?.presentFindNavigator(showingReplace: false)
+                            self?.findOnPage()
                         },
                     ]))
         }
@@ -642,7 +685,16 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
                     },
                     UIAction(title: L("home"), image: UIImage(systemName: "house")) { [weak self] _ in self?.showHome()
                     },
+                    UIAction(title: L("library.title"), image: UIImage(systemName: "book")) { [weak self] _ in
+                        self?.showLibrary()
+                    },
                 ]))
+        if currentChromeState().canCollapse {
+            items.append(
+                UIAction(title: L("chrome.hide"), image: UIImage(systemName: "chevron.down")) {
+                    [weak self] _ in self?.hideChrome()
+                })
+        }
         items.append(
             UIAction(title: L("settings"), image: UIImage(systemName: "gearshape")) { [weak self] _ in
                 self?.showSettings()
@@ -652,23 +704,23 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
 
     func share(_ url: URL) {
         let a = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        a.popoverPresentationController?.sourceView = menuButton
+        a.popoverPresentationController?.sourceView = chrome.menuButton
         present(a, animated: true)
     }
 
     @objc func showConnection() {
+        let tunnel = TunnelController.shared
         var message: String
-        switch TunnelController.shared.state {
+        switch tunnel.state {
         case .verified(let ip):
             message = String(format: L("connection.exit"), ip) + "\n" + (ProfileStore.shared.active?.title ?? "")
             if let zone = Region.shared.zone(for: ip) { message += "\n" + Region.describe(zone) }
         case .noProfile: message = L("chip.noServer")
         case .failed(let text): message = text
-        default:
-            message = L("chip.reconnecting")
-            if TunnelController.shared.offline {
-                message = L("chip.offline")
-            } else if let diagnosis = TunnelController.shared.diagnosis {
+        case .mismatch(let expected, let seen): message = String(format: L("mismatch.detail"), seen, expected)
+        case .starting, .reconnecting:
+            message = tunnel.verificationTitle
+            if !tunnel.offline, let diagnosis = tunnel.diagnosis {
                 message += "\n\n" + diagnosis
             }
         }
@@ -682,11 +734,11 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             }
         }
         let alert = UIAlertController(title: L("connection.title"), message: message, preferredStyle: .alert)
-        switch TunnelController.shared.state {
+        switch tunnel.state {
         case .verified, .noProfile, .mismatch: break
         default:
             alert.addAction(
-                UIAlertAction(title: L("retry"), style: .default) { _ in TunnelController.shared.restartCore() })
+                UIAlertAction(title: L("retry"), style: .default) { _ in tunnel.retryConnection() })
         }
         alert.addAction(UIAlertAction(title: L("servers"), style: .default) { [weak self] _ in self?.showServers() })
         alert.addAction(UIAlertAction(title: L("close"), style: .cancel))
@@ -704,11 +756,24 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
                     : String(format: L("key.offer.detail"), profile.name, profile.exitIPv4 ?? "—"),
                 preferredStyle: .alert)
             a.addAction(UIAlertAction(title: L("cancel"), style: .cancel))
-            a.addAction(
-                UIAlertAction(title: old != nil ? L("key.update") : L("import.add"), style: .default) { [weak self] _ in
-                    guard let stored = try? ProfileStore.shared.upsert(profile) else { return }
-                    self?.use(stored.id)
-                })
+            if let old {
+                a.addAction(
+                    UIAlertAction(title: L("key.update"), style: .default) { [weak self] _ in
+                        guard let stored = try? ProfileStore.shared.upsert(profile, updating: old.id) else { return }
+                        self?.use(stored.id)
+                    })
+                a.addAction(
+                    UIAlertAction(title: L("key.addAsNew"), style: .default) { [weak self] _ in
+                        guard let stored = try? ProfileStore.shared.insertNew(profile) else { return }
+                        self?.use(stored.id)
+                    })
+            } else {
+                a.addAction(
+                    UIAlertAction(title: L("import.add"), style: .default) { [weak self] _ in
+                        guard let stored = try? ProfileStore.shared.insertNew(profile) else { return }
+                        self?.use(stored.id)
+                    })
+            }
             (presentedViewController ?? self).present(a, animated: true)
         } catch {
             let a = UIAlertController(
@@ -720,7 +785,12 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
 
     @objc func showServers() {
         let host = UIHostingController(
-            rootView: NavigationStack { ServersView(onDone: { [weak self] in self?.dismiss(animated: true) }) })
+            rootView: NavigationStack {
+                ServersView(onDone: { [weak self] in
+                    self?.updateChromeMetadata()
+                    self?.dismiss(animated: true)
+                })
+            })
         present(host, animated: true)
     }
 

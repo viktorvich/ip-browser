@@ -1,4 +1,4 @@
-## What changes for a person using IP Browser
+## What changes for a person using IPSurf
 
 ## How it was proven
 <!-- the command and its output, a test, a lab hook run, a leak test screenshot -->

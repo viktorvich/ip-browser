@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="docs/images/icon.png" width="96" height="96" alt="IP Browser">
+  <img src="docs/images/icon.png" width="96" height="96" alt="IPSurf">
 </p>
 
-<h1 align="center">IP Browser</h1>
+<h1 align="center">IPSurf</h1>
 
 <p align="center">
   <b>An iPhone browser that opens every website from your own server's IP address.<br>Pages and downloads leave only from the server you chose; if it is unavailable, the browser waits.</b>
 </p>
 
 <p align="center">
-  <a href="https://apps.apple.com/app/id6837805166"><img src="https://img.shields.io/badge/App%20Store-IP%20Browser-0D96F6?logo=apple&logoColor=white" alt="Download on the App Store"></a>
+  <a href="https://apps.apple.com/app/id6837805166"><img src="https://img.shields.io/badge/App%20Store-IPSurf-0D96F6?logo=apple&logoColor=white" alt="Download on the App Store"></a>
   <a href="../../actions/workflows/ci.yml"><img src="../../actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/iOS-18.4%2B-black?logo=apple" alt="iOS 18.4+">
   <img src="https://img.shields.io/badge/Swift-5-F05138?logo=swift&logoColor=white" alt="Swift 5">
@@ -34,7 +34,7 @@
   <img src="docs/images/en/leak-test.jpg" width="200" alt="Built-in leak test">
   <img src="docs/images/en/install.jpg" width="200" alt="Install on your own server">
 </p>
-<p align="center"><sub>The server's address is blurred in the screenshots.</sub></p>
+<p align="center"><sub>The screenshots use a demonstration server.</sub></p>
 
 ---
 
@@ -45,7 +45,7 @@ the address changes. Others show what they show by country. What you want then i
 always uses one address — your server's — never your own, and keeps those logins apart from everything else**, while the rest
 of the phone stays as it is.
 
-IP Browser is that browser. You give it a server (any small VPS), it sets the server up by itself in about half a minute, and
+IPSurf is that browser. You give it a server (any small VPS), it sets the server up by itself in about half a minute, and
 from then on every page it opens leaves from that server's address — or does not leave at all.
 
 ## Features
@@ -62,8 +62,7 @@ from then on every page it opens leaves from that server's address — or does n
   stops while you browse, new pages move to TCP by themselves (≈2 s for a new site).
 - 🗂️ **A profile per server — separate browsers in one app.** 🇬🇧 United Kingdom, 🇫🇮 Finland, 🇺🇸 USA… named by their
   country automatically. Each has its own sign-ins, cookies and site data, tabs, favorites, history and clock; a profile has
-  no cookies or storage of another (the device's own traits are the same in all of them, as in Safari's profiles). Switch at
-  the top with one tap.
+  no cookies or storage of another (the device's own traits are the same in all of them, as in Safari's profiles). Choose a profile from the bottom bar.
 - 🌍 **Looks local, not just routed.** Websites see the server's time zone in windows, frames and the Blob workers a page
   creates (a site's service worker and workers loaded from a script file see the phone's zone — [measured](docs/LEAKS.md)),
   Safari's own user agent, and «location denied».
@@ -76,9 +75,9 @@ from then on every page it opens leaves from that server's address — or does n
 
 ## Quick start
 
-1. **Get the app.** Install [IP Browser on the App Store](https://apps.apple.com/app/id6837805166) (iOS 18.4+),
+1. **Get the app.** Install [IPSurf on the App Store](https://apps.apple.com/app/id6837805166) (iOS 18.4+),
    or build from source on a Mac with Xcode ([how](#build-from-source)).
-2. **Have a key? You are done.** Someone running an IP Browser server can give you a key or a QR code:
+2. **Have a key? You are done.** Someone running an IPSurf server can give you a key or a QR code:
    *Servers → Add by key or QR*. No server of your own needed.
 3. **Or get a server.** Any VPS with Ubuntu 22.04/24.04 or Debian 12/13, one public IPv4, 1 GB RAM — usually 3–6 $ a month.
    Choose the country you want websites to see, and check that the geo-IP services agree on it ([why](#faq)).
@@ -87,13 +86,13 @@ from then on every page it opens leaves from that server's address — or does n
 5. **Browse.** The profile turns green: «Sites see only &lt;your server&gt;». Open anything; check *Settings → Leak test*.
 
 Can't reach your server over SSH from your network? Open the server's **web console** in your hosting account and run the
-installer this version of the app carries — fetched by its own checksum, so the console runs exactly that script or nothing:
+published installer. The checksum verifies the downloaded script before it runs.
 
 ```sh
-curl -fsSLo ipb.sh https://raw.githubusercontent.com/viktorvich/ip-browser/installer-a49ff7d71a17/Server/install.sh && echo "a49ff7d71a17412a79cf09448dcd4e911f15e9112a20f74da64b443290f63010  ipb.sh" | sha256sum -c - && $(command -v sudo) bash ipb.sh install
+curl -fsSLo ipb.sh https://raw.githubusercontent.com/viktorvich/ip-browser/installer-550034b28c79/Server/install.sh && echo "550034b28c79196fc449b1dfdf398d42706088ee09751b0ae2cf2c0afd5b7977  ipb.sh" | sha256sum -c - && $(command -v sudo) bash ipb.sh install
 ```
 
-It prints a key and a QR code to add in the app.
+It prints a key and a QR code to add in the app. To use the installer from this checkout, copy `Server/install.sh` to the server and run `sudo bash install.sh install` from that directory.
 
 ## How it works
 
@@ -110,9 +109,9 @@ flowchart LR
   network settings are not touched.
 - **No way around the server.** The core's only outbounds are your server's two connections; private and local destinations are dropped;
   website names are resolved on the server.
-- **The exit is witnessed, per connection.** Before the first page, after every network change and every 10 minutes, the app asks a
-  public IP-echo service *through each connection* which address websites see. One that answers from another address closes the
-  browser until you decide.
+- **The exit is witnessed, per connection.** Before browsing, after network changes and during periodic checks,
+  the app asks three public address services through each connection. Two matching replies confirm the door.
+  Disagreeing results pause browsing while the app checks again.
 - **LocalGate** is the one door WebKit knows. It lets a profile's pages through only that profile's verified connections, keeps
   what the browser sent until the site answers, and hands it to the other connection if the first one goes silent — never a request
   that could have reached the site already.
@@ -123,7 +122,7 @@ More: [architecture & code map](docs/ARCHITECTURE.md) · [leak measurements](doc
 
 ## Security model
 
-| IP Browser makes sure that… | …and does not claim to |
+| IPSurf makes sure that… | …and does not claim to |
 |---|---|
 | every page, its DNS and its downloads leave only from your server's address, or not at all | hide what you do from **your server's owner** (they can see which sites you connect to, not HTTPS content) |
 | each connection proved its exit address before carrying a page | make you anonymous like Tor: your device's traits (model, screen, fonts) are the same in every profile, as in Safari's profiles |
@@ -137,7 +136,7 @@ Found a way around it? Please report it privately: [SECURITY.md](SECURITY.md).
 
 ## How it compares
 
-| | IP Browser | A browser with a server in its settings | Tor (Onion Browser) |
+| | IPSurf | A browser with a server in its settings | Tor (Onion Browser) |
 |---|:---:|:---:|:---:|
 | Only the browser uses the server, the rest of the phone does not | ✅ | ✅ | ✅ |
 | Never falls back to your own address | ✅ by design | ⚠️ WebRTC and fallbacks | ✅ |
@@ -236,14 +235,14 @@ Issues and pull requests are welcome — please read [CONTRIBUTING.md](CONTRIBUT
 
 ## Acknowledgments
 
-IP Browser stands on [Xray-core](https://github.com/XTLS/Xray-core) and [libXray](https://github.com/XTLS/libXray),
+IPSurf stands on [Xray-core](https://github.com/XTLS/Xray-core) and [libXray](https://github.com/XTLS/libXray),
 [Hysteria](https://github.com/apernet/hysteria), [Caddy](https://github.com/caddyserver/caddy), Apple's
 [SwiftNIO](https://github.com/apple/swift-nio), [SwiftNIO SSH](https://github.com/apple/swift-nio-ssh) and
 [Swift Crypto](https://github.com/apple/swift-crypto). Their licenses: [App/Resources/licenses.txt](App/Resources/licenses.txt).
 
 ## License
 
-IP Browser is open source and dual-licensed:
+IPSurf is open source and dual-licensed:
 
 1. **Open source:** the [GNU Affero General Public License v3.0 or later](LICENSE) (AGPL-3.0-or-later). Anyone may use, study,
    change and share it. A modified version you give to others, as an app or as a network service, must come with its complete
@@ -251,10 +250,10 @@ IP Browser is open source and dual-licensed:
 2. **Commercial:** a separate license is available to anyone who cannot meet the AGPL, for example a closed-source product. Ask
    in [issues](https://github.com/viktorvich/ip-browser/issues).
 
-Copyright © 2026 viktorvich. The name "IP Browser" and its icon are not covered by either license: a modified version must
+Copyright © 2026 viktorvich. The name "IPSurf" and its icon are not covered by either license: a modified version must
 use its own name and icon. Versions published before 21 November 2026 carry the MIT License. Bundled components keep their own
 licenses (MPL-2.0, MIT, Apache-2.0, BSD, LGPL-3.0 with a static-linking exception).
 
 ## Profile copies
 
-Hold a profile name → **Copy profile** (also in the profiles list). The copy starts with separate cookies, sign-ins, website storage, history and tabs; the original keeps its data. Server connection settings are copied, SSH administration is not. The exit IP stays the same, so sites may still correlate visits by IP and other signals.
+In **Profiles and servers**, touch and hold a profile row, then choose **Copy profile**. The copy starts with separate cookies, sign-ins, website storage, history and tabs; the original keeps its data. Server connection settings are copied, SSH administration is not. The exit IP stays the same, so sites may still correlate visits by IP and other signals.

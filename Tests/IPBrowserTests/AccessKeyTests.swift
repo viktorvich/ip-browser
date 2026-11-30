@@ -60,4 +60,28 @@ final class AccessKeyTests: XCTestCase {
         }
         XCTAssertThrowsError(try AccessKey.parse("ipbrowser://add?n=x&l=%%%"))
     }
+
+    func testMalformedQueryPairsDoNotCrash() throws {
+        // Previously crashed with index-out-of-range when splitting "=" with empty subsequences omitted.
+        XCTAssertThrowsError(try AccessKey.parse("hy2://a:b@203.0.113.10:443/?="))
+        XCTAssertThrowsError(try AccessKey.parse("hy2://a:b@203.0.113.10:443/?&&=&=val"))
+        XCTAssertThrowsError(try AccessKey.parse("vless://id@203.0.113.10:443?=&"))
+        let ok = "hy2://a:b@203.0.113.10:443/?=&obfs=salamander&obfs-password=mask#OK"
+        let parsed = try AccessKey.parse(ok)
+        XCTAssertEqual(parsed.links, [ok])
+        XCTAssertEqual(AccessKey.Link(ok)?.host, "203.0.113.10")
+        XCTAssertEqual(AccessKey.Link("hy2://u:p@[2001:db8::1]:443,20000-29999/?obfs=salamander")?.host, "2001:db8::1")
+    }
+
+    func testSchemeHostAndExitIPv4Validation() {
+        let valid = AccessKey.encode(name: "My server", exit: "203.0.113.10", links: [hop])
+        let wrongHost = valid.replacingOccurrences(of: "ipbrowser://add?", with: "ipbrowser://evil?")
+        XCTAssertThrowsError(try AccessKey.parse(wrongHost)) { error in
+            XCTAssertEqual(error as? AccessKey.Problem, .invalid)
+        }
+        let badIP = valid.replacingOccurrences(of: "ip=203.0.113.10", with: "ip=not-an-ip")
+        XCTAssertThrowsError(try AccessKey.parse(badIP)) { error in
+            XCTAssertEqual(error as? AccessKey.Problem, .invalid)
+        }
+    }
 }

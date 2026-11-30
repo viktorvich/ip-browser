@@ -24,45 +24,60 @@ struct TabsView: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 16) {
                     ForEach(items) { item in
-                        Button {
-                            onSelect(item.id)
-                        } label: {
-                            VStack(spacing: 0) {
-                                HStack(spacing: 6) {
-                                    Text(item.title).font(.caption.weight(.semibold)).lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    Button {
-                                        close(item.id)
-                                    } label: {
-                                        Image(systemName: "xmark").font(.caption.weight(.bold)).foregroundStyle(
-                                            .secondary
-                                        )
-                                        .frame(width: 24, height: 24)
-                                    }.buttonStyle(.plain).accessibilityLabel(L("tab.close"))
+                        VStack(spacing: 0) {
+                            HStack(spacing: 4) {
+                                Button {
+                                    onSelect(item.id)
+                                } label: {
+                                    Text(item.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.primary)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                                        .padding(.leading, 10)
+                                        .contentShape(Rectangle())
                                 }
-                                .padding(.leading, 10).padding(.trailing, 4).frame(height: 30)
-                                .background(Color(.tertiarySystemBackground))
+                                .buttonStyle(.plain)
+                                Button {
+                                    close(item.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(Color.secondary)
+                                        .frame(width: 36, height: 34)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(L("tab.close"))
+                            }
+                            .frame(height: 34)
+                            .background(Color(.tertiarySystemBackground))
+                            Button {
+                                onSelect(item.id)
+                            } label: {
                                 Group {
                                     if let image = item.image {
                                         Image(uiImage: image).resizable().scaledToFill()
                                     } else {
                                         VStack(spacing: 8) {
                                             Image(systemName: "globe").font(.largeTitle).foregroundStyle(.tertiary)
-                                            Text(L("tab.start")).font(.caption).foregroundStyle(.secondary)
+                                            Text(L("tab.start")).font(.caption).foregroundStyle(Color.secondary)
                                         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(
                                             Color(.systemBackground))
                                     }
                                 }
                                 .frame(height: 210).clipped()
+                                .contentShape(Rectangle())
                             }
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(
-                                        item.current ? Color.accentColor : Color(.separator),
-                                        lineWidth: item.current ? 3 : 0.5))
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(item.title)
                         }
-                        .buttonStyle(.plain)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(
+                                    item.current ? Color.accentColor : Color(.separator),
+                                    lineWidth: item.current ? 3 : 0.5))
                     }
                 }
                 .padding(16)

@@ -154,10 +154,10 @@ struct SettingsView: View {
     private var serverRow: some View {
         let _ = tick
         let p = ProfileStore.shared.active
-        let state = TunnelController.shared.state
+        let tunnel = TunnelController.shared
         let detail: String
         let color: Color
-        switch state {
+        switch tunnel.state {
         case .verified(let ip):
             detail = String(format: L("settings.server.verified"), ip)
             color = .green
@@ -170,8 +170,8 @@ struct SettingsView: View {
         case .failed:
             detail = L("chip.failed")
             color = .red
-        default:
-            detail = L("chip.reconnecting")
+        case .starting, .reconnecting:
+            detail = tunnel.verificationTitle
             color = .orange
         }
         return HStack(spacing: 12) {

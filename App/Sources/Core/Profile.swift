@@ -67,6 +67,11 @@ struct ServerProfile: Codable, Identifiable, Equatable {
             return nil
         }
     }
+
+    /// Normalized dial endpoints parsed from share links (distinct from the NAT/exit IPv4).
+    var dialHosts: Set<String> {
+        Set(links.compactMap { AccessKey.Link($0)?.host })
+    }
 }
 
 enum AppError: LocalizedError {

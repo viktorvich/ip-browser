@@ -2,59 +2,133 @@ import ImageIO
 import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
+import WebKit
 
 /// A web page's «choose file»: a photo from the library or any file from Files. Every image,
 /// whichever way it came, is re-encoded without its metadata (location, camera, dates) before the
 /// page gets it, as the privacy policy says; other files go as they are.
+///
+/// Every presentation gets a unique request ID bound to its profile session and WKWebView so
+/// late async callbacks after switching profiles or closing tabs can never leak files into
+/// another request or profile.
 final class UploadPicker: NSObject, UIDocumentPickerDelegate, PHPickerViewControllerDelegate {
-    private var completion: (([URL]?) -> Void)?
+    private struct Request {
+        let id: UUID
+        let sessionID: UUID?
+        weak var webView: WKWebView?
+        weak var presenter: UIViewController?
+        weak var presented: UIViewController?
+        let completion: ([URL]?) -> Void
+    }
+
+    private var active: Request?
 
     func present(
         from host: UIViewController, sourceView: UIView, multiple: Bool,
+        sessionID: UUID?, webView: WKWebView,
         completion: @escaping ([URL]?) -> Void
     ) {
-        finish(nil)
-        self.completion = completion
+        cancelAll()
+        let reqID = UUID()
         let sheet = UIAlertController(title: L("attach"), message: nil, preferredStyle: .actionSheet)
+        active = Request(
+            id: reqID, sessionID: sessionID, webView: webView, presenter: host, presented: sheet,
+            completion: completion)
         sheet.addAction(
             UIAlertAction(title: L("attach.photo"), style: .default) { [weak self, weak host] _ in
+                guard let self, self.active?.id == reqID else { return }
                 var c = PHPickerConfiguration()
                 c.filter = .images
                 c.selectionLimit = multiple ? 0 : 1
                 let picker = PHPickerViewController(configuration: c)
                 picker.delegate = self
+                self.active?.presented = picker
                 host?.present(picker, animated: true)
             })
         sheet.addAction(
             UIAlertAction(title: L("attach.file"), style: .default) { [weak self, weak host] _ in
+                guard let self, self.active?.id == reqID else { return }
                 let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
                 picker.allowsMultipleSelection = multiple
                 picker.delegate = self
+                self.active?.presented = picker
                 host?.present(picker, animated: true)
             })
-        sheet.addAction(UIAlertAction(title: L("cancel"), style: .cancel) { [weak self] _ in self?.finish(nil) })
+        sheet.addAction(
+            UIAlertAction(title: L("cancel"), style: .cancel) { [weak self] _ in
+                self?.finish(requestID: reqID, urls: nil)
+            })
         sheet.popoverPresentationController?.sourceView = sourceView
         host.present(sheet, animated: true)
     }
 
-    private func finish(_ urls: [URL]?) {
-        completion?(urls)
-        completion = nil
+    /// Cancel any active upload request belonging to the given profile session or webView.
+    func cancel(sessionID: UUID? = nil, webView: WKWebView? = nil) {
+        guard let req = active else { return }
+        if let sessionID, req.sessionID != sessionID { return }
+        if let webView, req.webView !== webView { return }
+        cancelAll()
     }
 
-    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let files = urls.compactMap(Self.cleaned)
-            DispatchQueue.main.async { self.finish(files.isEmpty ? nil : files) }
+    func cancelAll() {
+        guard let req = active else { return }
+        active = nil
+        if let presented = req.presented, presented.presentingViewController != nil {
+            presented.dismiss(animated: false)
+        }
+        req.completion(nil)
+    }
+
+    private func finish(requestID: UUID, urls: [URL]?) {
+        guard let req = active, req.id == requestID else {
+            Self.cleanup(urls)
+            return
+        }
+        active = nil
+        guard req.webView != nil else {
+            Self.cleanup(urls)
+            req.completion(nil)
+            return
+        }
+        req.completion(urls)
+    }
+
+    private static func cleanup(_ urls: [URL]?) {
+        guard let urls else { return }
+        let tmp = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        for u in urls {
+            let parent = u.deletingLastPathComponent().standardizedFileURL
+            if parent.path.hasPrefix(tmp) && parent.path != tmp {
+                try? FileManager.default.removeItem(at: parent)
+            }
         }
     }
 
-    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(nil) }
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let reqID = active?.id else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let files = urls.compactMap(Self.cleaned)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    Self.cleanup(files)
+                    return
+                }
+                self.finish(requestID: reqID, urls: files.isEmpty ? nil : files)
+            }
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        guard let reqID = active?.id else { return }
+        finish(requestID: reqID, urls: nil)
+    }
 
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        let reqID = active?.id
         picker.dismiss(animated: true)
+        guard let reqID else { return }
         if results.isEmpty {
-            finish(nil)
+            finish(requestID: reqID, urls: nil)
             return
         }
         let group = DispatchGroup()
@@ -71,7 +145,13 @@ final class UploadPicker: NSObject, UIDocumentPickerDelegate, PHPickerViewContro
                 lock.unlock()
             }
         }
-        group.notify(queue: .main) { [weak self] in self?.finish(files.isEmpty ? nil : files) }
+        group.notify(queue: .main) { [weak self] in
+            guard let self else {
+                Self.cleanup(files)
+                return
+            }
+            self.finish(requestID: reqID, urls: files.isEmpty ? nil : files)
+        }
     }
 
     /// A picked file as the page gets it: an image re-encoded without metadata, anything else as it

@@ -25,6 +25,7 @@ extension BrowserController {
         self.labProfiles()
         self.labFailover()
         self.labPending()
+        self.labChrome()
         if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-ui"),
             i + 1 < ProcessInfo.processInfo.arguments.count
         {
@@ -393,6 +394,97 @@ extension BrowserController {
                 )
             } catch {
                 print("IPB_MANAGE failed \(error.localizedDescription.replacingOccurrences(of: "\n", with: " ⏎ "))")
+            }
+        }
+    }
+
+    /// Lab: verify expanded vs collapsed chrome layout, nested overflow scrollers, real input keyboard, and viewport metrics.
+    func labChrome() {
+        let args = ProcessInfo.processInfo.arguments
+        guard args.contains("-labchrome") || args.contains("-labchrome-collapsed") || args.contains("-labchrome-nested") else { return }
+        labChromeActive = true
+        let wantCollapsed = args.contains("-labchrome-collapsed")
+        let nestedMode = args.contains("-labchrome-nested")
+        if ProfileStore.shared.profiles.isEmpty {
+            let demo1 = ServerProfile(
+                name: "My server", links: ["hy2://demo:pass@203.0.113.10:443/?sni=example.net&obfs=salamander&obfs-password=x#HOP"],
+                exitIPv4: "203.0.113.10", origin: .imported)
+            let demo2 = ServerProfile(
+                name: "Second server", links: ["hy2://demo:pass@203.0.113.11:443/?sni=example.net&obfs=salamander&obfs-password=x#HOP"],
+                exitIPv4: "203.0.113.11", origin: .imported)
+            _ = try? ProfileStore.shared.upsert(demo1)
+            _ = try? ProfileStore.shared.upsert(demo2)
+            ProfileStore.shared.activeID = demo1.id
+            updateChromeMetadata()
+        }
+        let c = WKWebViewConfiguration()
+        PageScrollObserver.install(in: c.userContentController, owner: self)
+        let w = makeWebView(c)
+        switchTo(w)
+        showWeb()
+        address.text = "example.com"
+        let paras = (1...55).map { "<p>Message \($0) — testing full-screen scrolling content area in IPSurf.</p>" }.joined()
+        let meterJS = """
+        <script>
+        function upd(){
+          var f=document.getElementById('feed');
+          var el=document.getElementById('stat');
+          if(el) el.textContent='height '+window.innerHeight+', y '+Math.round(window.scrollY)+', list '+(f?Math.round(f.scrollTop):0);
+        }
+        window.addEventListener('resize',upd);
+        window.addEventListener('scroll',upd,{passive:true});
+        document.addEventListener('scroll',upd,{capture:true,passive:true});
+        setInterval(upd,250); upd();
+        </script>
+        """
+        let html: String
+        if nestedMode {
+            html = """
+            <!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>
+            <style>
+            html,body{margin:0;padding:0;height:100%;overflow:hidden;font:16px/1.5 -apple-system;background:#fff;color:#111}
+            #shell{display:flex;flex-direction:column;height:100dvh}
+            #hdr{flex:0 0 44px;background:#1a73e8;color:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 16px;font-weight:600}
+            #stat{font-size:12px;font-weight:400;opacity:.95}
+            #feed{flex:1 1 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 16px}
+            #ftr{flex:0 0 52px;background:#f1f3f4;border-top:1px solid #ddd;display:flex;align-items:center;padding:6px 12px}
+            #composer{width:100%;height:36px;font-size:16px;padding:0 12px;border:1px solid #ccc;border-radius:18px}
+            </style></head><body>
+            <div id='shell'>
+              <div id='hdr'><span>Nested scrolling</span><span id='stat'>height 0, y 0, list 0</span></div>
+              <div id='feed'>\(paras)</div>
+              <div id='ftr'><input id='composer' placeholder='Website input' aria-label='Website input'></div>
+            </div>\(meterJS)</body></html>
+            """
+        } else {
+            html = """
+            <!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>
+            <style>
+            body{margin:0;padding:56px 16px 76px;font:16px/1.5 -apple-system;background:#fff;color:#111}
+            #hdr{position:fixed;top:0;left:0;right:0;height:44px;background:#1a73e8;color:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 16px;font-weight:600;z-index:10}
+            #stat{font-size:12px;font-weight:400;opacity:.95}
+            #ftr{position:fixed;bottom:0;left:0;right:0;height:52px;background:#f1f3f4;border-top:1px solid #ddd;display:flex;align-items:center;padding:6px 12px;z-index:10}
+            #composer{width:100%;height:36px;font-size:16px;padding:0 12px;border:1px solid #ccc;border-radius:18px}
+            </style></head><body>
+            <div id='hdr'><span>Document scrolling</span><span id='stat'>height 0, y 0, list 0</span></div>
+            \(paras)
+            <div id='ftr'><input id='composer' placeholder='Website input' aria-label='Website input'></div>
+            \(meterJS)</body></html>
+            """
+        }
+        w.loadHTMLString(html, baseURL: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak w] in
+            guard let self, let w else { return }
+            self.currentStatusSymbol = "checkmark.shield.fill"
+            self.currentStatusColor = .systemGreen
+            self.updateChromeMetadata()
+            if wantCollapsed {
+                w.scrollView.setContentOffset(CGPoint(x: 0, y: 260), animated: false)
+                self.chromeScroll.reset(collapsed: true)
+                self.syncChromeLayout(animated: false)
+            } else {
+                self.chromeScroll.reset(collapsed: false)
+                self.syncChromeLayout(animated: false)
             }
         }
     }

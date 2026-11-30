@@ -2,21 +2,63 @@ import Foundation
 import Network
 import UIKit
 
-/// What the witness saw through one kind's own door of the core.
+/// What the witnesses saw through one kind's own door of the core.
 struct KindWitness: Equatable {
     let kind: String
     let port: Int
     let ip: String?
     let seconds: TimeInterval
+    /// IPv4 observations reported by independent witnesses through this door.
+    let witnesses: [String]
+    let reachedWitness: Bool
+
+    init(
+        kind: String, port: Int, ip: String?, seconds: TimeInterval,
+        witnesses: [String]? = nil, reachedWitness: Bool = false
+    ) {
+        self.kind = kind
+        self.port = port
+        self.ip = ip
+        self.seconds = seconds
+        self.witnesses = witnesses ?? (ip.map { [$0] } ?? [])
+        self.reachedWitness = reachedWitness || !self.witnesses.isEmpty
+    }
+}
+
+/// Collect replies from the three independent services on one door. A result
+/// becomes final once there is agreement, a conflict, or no request left.
+struct WitnessRound {
+    private var remaining: Int
+    private(set) var observations: [String] = []
+    private(set) var reachedWitness = false
+    private(set) var finished = false
+
+    init(requests: Int) { remaining = requests }
+
+    mutating func receive(_ ip: String?, reached: Bool) -> Bool {
+        guard !finished else { return false }
+        remaining -= 1
+        reachedWitness = reachedWitness || reached
+        if let ip { observations.append(ip) }
+        finished = remaining == 0 || observations.count >= 2
+        return finished
+    }
+
+    var agreedIP: String? {
+        guard observations.count >= 2 && Set(observations).count == 1 else { return nil }
+        return observations.first
+    }
 }
 
 /// The decision over one round of witnesses (unit-tested): websites open only when every kind
-/// that answered left from one address and it is the profile's.
+/// that answered left from one address (confirmed by agreeing witnesses) and it is the profile's.
 enum ExitVerdict: Equatable {
-    /// No kind answered (no route from this network now).
+    /// None of the services returned a response through any door.
     case silent
-    /// The kinds of one key leave from different addresses: a wrong key or a wrongly configured
-    /// server, nothing the person could accept.
+    /// A service responded through the tunnel, but its address could not be confirmed.
+    case unconfirmed
+    /// Witnesses or kinds of one key leave from different addresses (split egress or misconfigured
+    /// key/server): nothing the person could accept.
     case kindsDiffer(String)
     /// A kind leaves from another address than the profile's.
     case mismatch(kind: String, expected: String, seen: String)
@@ -24,10 +66,17 @@ enum ExitVerdict: Equatable {
     case open(exit: String, doors: [KindWitness])
 
     static func decide(_ results: [KindWitness], expected: String?) -> ExitVerdict {
+        let observed = results.filter { !$0.witnesses.isEmpty }
+        if Set(observed.flatMap(\.witnesses)).count > 1 {
+            let detail = observed.map { result in
+                let ips = Set(result.witnesses).sorted().joined(separator: " / ")
+                return "\(result.kind) → \(ips)"
+            }.joined(separator: ", ")
+            return .kindsDiffer(detail)
+        }
         let answered = results.filter { $0.ip != nil }
-        guard let first = answered.first?.ip else { return .silent }
-        if Set(answered.compactMap(\.ip)).count > 1 {
-            return .kindsDiffer(answered.map { "\($0.kind) → \($0.ip ?? "?")" }.joined(separator: ", "))
+        guard let first = answered.first?.ip else {
+            return results.contains(where: \.reachedWitness) ? .unconfirmed : .silent
         }
         let exit = expected ?? first
         if let wrong = answered.first(where: { $0.ip != exit }) {
@@ -40,63 +89,111 @@ enum ExitVerdict: Equatable {
 /// The whole route of this browser: WebKit -> LocalGate (loopback) -> in-app core -> the
 /// profile's server -> the internet from ONE address.
 ///
-/// Websites open only after the exit witness, sent through each masked kind's own door of the
-/// core, saw the profile's exit address; a page then passes only through a kind whose exit was
-/// seen (LocalGate). Every new core (a switch, a network change) starts closed. A transient
-/// outage (a carrier's reconnect, a train tunnel, an app switch) only pauses: nothing can leave
-/// another way, because the core has no direct outbound and WebKit's proxy has no failover. A
-/// different exit address closes the gate hard until the person decides.
+/// Websites open only after independent exit witnesses, sent concurrently through each masked
+/// kind's own door of the exact running core instance, agree on the profile's exit address;
+/// a page then passes only through a kind whose exit was seen (LocalGate). Every new core
+/// (a switch, a network change) starts closed. Verification rounds are strictly bound to
+/// `(generation, verifyRound, activeCore.id)` so stale callbacks can never open the gate.
 final class TunnelController {
+    enum VerificationIssue: Equatable {
+        case noReply(kinds: [String], websiteResponded: Bool)
+        case noAgreement
+        case localGateway
+    }
+
     enum State: Equatable {
         case noProfile
         case starting
         case verified(ip: String)
-        case reconnecting(ip: String?)
+        case reconnecting(VerificationIssue? = nil)
         case mismatch(expected: String, seen: String)
         case failed(String)
     }
 
     static let shared = TunnelController()
     let gate = LocalGate()
-    private(set) var state: State = .starting { didSet { if state != oldValue { notify() } } }
-    /// Websites may use the tunnel (set only after a verified exit; kept through a reconnect).
-    private(set) var isOpen = false
+    private var routeState: State = .starting { didSet { if routeState != oldValue { notify() } } }
+    private var gatewayWasReady = false
+    private var gatewayReady = false
+
+    var state: State {
+        if gatewayWasReady, !gatewayReady, profileID != nil { return .reconnecting(.localGateway) }
+        return routeState
+    }
+
+    /// Both the stable listener and the current core's admission are required for a new page.
+    private var admittedExit: String?
+    private var confirmedDoors: [Int: KindWitness] = [:]
+    var isOpen: Bool { gatewayReady && admittedExit != nil }
     /// The profile the tunnel runs for now: only its pages may pass the gate.
     private(set) var profileID: UUID?
     private var witnessSession: URLSession?
+    /// Main-thread snapshot of the core running for the current generation (never reads global XrayEngine.current).
+    private var activeCore: XrayEngine.Running?
     private var generation = 0
+    private var verifyRound = 0
     private var checking = false
     private var verifyAgain = false
-    private var pathChange = 0
+    private var restartTask: DispatchWorkItem?
+    private var needsRestart = false
     private var retryDelay: TimeInterval = 1
+    private var retry: DispatchWorkItem?
     private var backgroundedAt: Date?
     /// Wi-Fi ↔ mobile, a VPN app switched on or off: the route to the server changed, so the
     /// exit is verified again at once instead of showing an old «verified».
     private let pathMonitor = NWPathMonitor()
     private var lastPath: String?
     var onChange: [(State) -> Void] = []
-    /// Plain words about what does not get through from this network (set by describe()).
-    private(set) var diagnosis: String? { didSet { notify() } }
     /// The phone itself has no network (airplane mode, no signal): said as it is.
     private(set) var offline = false { didSet { if offline != oldValue { notify() } } }
-    private var activatedAt = Date()
-    private var failingSince = Date()
-    private var lastDiagnosis = Date.distantPast
-    /// The generation whose background re-check of the kinds is scheduled.
-    private var recheckFor = -1
-    private var recheckSummary = ""
-    private var lastTroubleCheck = Date.distantPast
-    /// How long the witness took through each door at the last verification.
-    private var doorSeconds: [Int: TimeInterval] = [:]
+    private var periodicCheck: DispatchWorkItem?
+    private var previousProof = ""
+    private var troubleCheck: DispatchWorkItem?
+    private var lastTroubleCheck: TimeInterval = -.infinity
+
+    var verificationTitle: String {
+        if offline { return L("chip.offline") }
+        if case .reconnecting(let issue?) = state {
+            switch issue {
+            case .localGateway: return L("chip.gatewayRecovering")
+            case .noReply(_, false): return L("chip.noResponse")
+            case .noReply, .noAgreement: return L("chip.exitCheckUnavailable")
+            }
+        }
+        return L(isOpen ? "chip.recheckingExit" : "chip.reconnecting")
+    }
+
+    var diagnosis: String? {
+        guard case .reconnecting(let issue?) = state else { return nil }
+        let cause: String
+        switch issue {
+        case .localGateway:
+            return L("diag.localGateway")
+        case .noAgreement:
+            cause = L("diag.insufficientWitnesses")
+        case .noReply(let kinds, let websiteResponded):
+            let summary = kinds.map { "\($0): " + L("diag.noReply") }.joined(separator: " · ")
+            cause = summary + "\n" + L(websiteResponded ? "diag.checkOnlySilent" : "diag.witnessesSilent")
+        }
+        let consequence = admittedExit.map { String(format: L("diag.lastVerified"), $0) }
+            ?? L("diag.waitingForProof")
+        return cause + "\n\n" + consequence
+    }
 
     /// The profile as stored now (its pinned exit can change while the tunnel runs).
     private var profile: ServerProfile? {
         profileID.flatMap { id in ProfileStore.shared.profiles.first { $0.id == id } }
     }
 
-    private func setOpen(_ open: Bool) {
-        isOpen = open
-        gate.setProfile(profileID, open: open)
+    private func setAdmission(_ exit: String?) {
+        admittedExit = exit
+        gate.setProfile(profileID, open: exit != nil)
+    }
+
+    private func revokeAdmission() {
+        setAdmission(nil)
+        confirmedDoors.removeAll()
+        gate.setVerified([])
     }
 
     private func notify() { for f in onChange { f(state) } }
@@ -105,8 +202,28 @@ final class TunnelController {
     /// Start the gate. `ready(true)`: profiles' proxies can be made; the browser then activates
     /// the active profile (pages, data and tunnel together).
     func boot(_ ready: @escaping (Bool) -> Void) {
-        gate.upstreamFailure = { [weak self] port in self?.doorTrouble(port) }
-        gate.doorStalled = { [weak self] port in self?.probeDoor(port) }
+        gate.upstreamFailure = { [weak self] _ in self?.recheckSoon() }
+        gate.availabilityChanged = { [weak self] available in
+            guard let self else { return }
+            self.gatewayReady = available
+            if available { self.gatewayWasReady = true }
+            self.log(available ? "local gateway listening" : "local gateway restarting")
+            self.notify()
+        }
+        gate.checkStall = { [weak self] check, done in
+            guard let self, self.admittedExit != nil, let core = self.activeCore else {
+                done([])
+                return
+            }
+            let gen = self.generation
+            RouteProbes.checkStall(check, in: core) { [weak self] responsive in
+                guard let self, self.generation == gen, self.activeCore?.id == core.id else {
+                    done([])
+                    return
+                }
+                done(responsive)
+            }
+        }
         gate.start { [weak self] result in
             guard let self else { return }
             switch result {
@@ -121,7 +238,7 @@ final class TunnelController {
                 Self.importProvisionedKey()
                 ready(true)
             case .failure(let error):
-                self.state = .failed(error.localizedDescription)
+                self.routeState = .failed(error.localizedDescription)
                 ready(false)
             }
         }
@@ -134,336 +251,326 @@ final class TunnelController {
         pathMonitor.start(queue: DispatchQueue(label: "app.ipbrowser.path"))
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) {
-            [weak self] _ in self?.backgroundedAt = Date()
+            [weak self] _ in
+            guard let self else { return }
+            self.backgroundedAt = Date()
+            self.gate.setForeground(false)
+        }
+        center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) {
+            [weak self] _ in
+            guard let self, self.backgroundedAt != nil else { return }
+            self.gatewayReady = false
+            self.gate.setForeground(true)
         }
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) {
             [weak self] _ in
-            guard let self else { return }
-            // After a long suspension the core's sessions are gone (iOS took its sockets): like a network change, a
-            // fresh core that starts closed - pages wait until its kinds are verified again, instead of meeting a dead
-            // route (a leak test right after a 20-minute pause said «the server does not answer», 21.11.2026).
-            if let since = self.backgroundedAt, Date().timeIntervalSince(since) > 25, ProfileStore.shared.active != nil {
-                self.log("back after \(Int(Date().timeIntervalSince(since))) s: fresh core")
-                self.restartCore(keepingPages: true)
-            }
+            guard let self, let since = self.backgroundedAt else { return }
             self.backgroundedAt = nil
+            if Date().timeIntervalSince(since) > 25 {
+                self.log("back after \(Int(Date().timeIntervalSince(since))) s: exit will be rechecked")
+                self.needsRestart = true
+            }
+            if self.needsRestart { self.scheduleCoreRestart() }
         }
     }
 
     private func pathChanged(_ path: NWPath, signature: String) {
-        // Offline = no physical network: a VPN tunnel or a cable link to a computer alone is
-        // not the internet.
         offline =
             path.status != .satisfied
             || !path.availableInterfaces.contains { [.wifi, .cellular, .wiredEthernet].contains($0.type) }
         defer { lastPath = signature }
         guard lastPath != signature else { return }
         log("network: " + ConnectionLog.describe(path))
-        guard lastPath != nil else { return }
-        // Wi-Fi ↔ mobile or the network came back: the core's UDP session belongs to the old
-        // path, so start a fresh core (same server, same exit) instead of waiting for its idle
-        // timeout. Pages and forms stay; nothing can leak meanwhile. One restart per change,
-        // after the path has been stable for 1.5 s (switching Wi-Fi off reports two or three
-        // paths within a second).
-        pathChange += 1
-        let change = pathChange
-        if case .verified(let ip) = state { state = .reconnecting(ip: ip) }
-        diagnosis = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, change == self.pathChange else { return }
-            if self.pathMonitor.currentPath.status == .satisfied, ProfileStore.shared.active != nil {
-                self.log("network settled: fresh core")
-                self.restartCore(keepingPages: true)
-            } else {
-                self.check(reason: "path")
-            }
+        if lastPath != nil { scheduleCoreRestart() }
+    }
+
+    /// Resume and network changes share a single restart after the path settles.
+    private func scheduleCoreRestart() {
+        guard profileID != nil else { return }
+        needsRestart = true
+        restartTask?.cancel()
+        restartTask = nil
+        guard backgroundedAt == nil, !offline else { return }
+        if admittedExit != nil { routeState = .reconnecting() }
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.backgroundedAt == nil, !self.offline else { return }
+            self.log("network/resume settled: fresh core")
+            self.restartCore(keepingPages: true)
         }
+        restartTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: task)
+    }
+
+    private func cancelScheduledChecks() {
+        retry?.cancel()
+        retry = nil
+        periodicCheck?.cancel()
+        periodicCheck = nil
+        troubleCheck?.cancel()
+        troubleCheck = nil
+        restartTask?.cancel()
+        restartTask = nil
+        needsRestart = false
+        confirmedDoors.removeAll()
+        retryDelay = 1
+        previousProof = ""
+        lastTroubleCheck = -.infinity
     }
 
     /// Start (or switch to) a profile. Existing website connections are closed: a connection
     /// must never continue on another server's exit.
     func activate(_ profile: ServerProfile?) {
+        cancelScheduledChecks()
         generation += 1
+        verifyRound += 1
         let gen = generation
+        activeCore = nil
+        verifyAgain = false
         profileID = profile?.id
-        setOpen(false)
+        setAdmission(nil)
         gate.setUpstream(nil)
         guard let profile else {
             XrayEngine.stop()
-            state = .noProfile
+            routeState = .noProfile
             log("no server")
             return
         }
         log("server «\(profile.title)»: start (\(profile.kinds))")
-        activatedAt = Date()
-        diagnosis = nil
-        lastDiagnosis = .distantPast
-        state = .starting
+        routeState = .starting
         XrayEngine.start(links: profile.links) { [weak self] result in
             guard let self, gen == self.generation else { return }
             switch result {
             case .success(let running):
+                self.activeCore = running
                 self.gate.setUpstream(running)
-                self.verify(gen: gen)
+                self.verify(gen: gen, core: running)
             case .failure(let error):
                 self.log("core did not start: \(error.localizedDescription)")
-                self.state = .failed(error.localizedDescription)
+                self.routeState = .failed(error.localizedDescription)
             }
         }
     }
 
     /// Verify the exit again, showing «reconnecting» meanwhile (a resume, a manual retry).
     func check(reason: String) {
-        guard ProfileStore.shared.active != nil, XrayEngine.current != nil else { return }
-        switch state {
-        case .verified(let ip): state = .reconnecting(ip: ip)
+        guard ProfileStore.shared.active != nil, let core = activeCore else { return }
+        switch routeState {
+        case .verified: routeState = .reconnecting()
         case .mismatch, .noProfile: return
         default: break
         }
-        verify(gen: generation)
+        verify(gen: generation, core: core)
     }
 
-    /// A page failed: look at the kinds again without alarming anyone (at most every 15 s).
-    func recheckSoon() { doorTrouble(nil) }
-
-    /// A door lost a connection (or none could carry one): the witness re-checks every kind
-    /// silently; a kind that does not answer stops carrying pages until it answers again.
-    private func doorTrouble(_ port: Int?) {
-        guard isOpen, !checking, Date().timeIntervalSince(lastTroubleCheck) > 15 else { return }
-        lastTroubleCheck = Date()
+    /// Page failures coalesce into one proof round. Committed stalls use their own short check.
+    func recheckSoon() {
+        guard admittedExit != nil, let core = activeCore, troubleCheck == nil else { return }
         let gen = generation
-        log("a kind lost a connection: re-check the kinds")
-        recheck(gen: gen)
-    }
-
-    /// A request through this door heard nothing for too long: one quick question through it alone
-    /// tells a dead path (UDP stopped on the way) from a slow site.
-    private func probeDoor(_ port: Int) {
-        guard let running = XrayEngine.current, let door = running.doors.first(where: { $0.port == port }),
-            let exit = profile?.exitIPv4
-        else {
-            gate.doorProbed(port, alive: true)
-            return
+        let delay = max(0, lastTroubleCheck + 15 - ProcessInfo.processInfo.systemUptime)
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.generation, self.activeCore?.id == core.id else { return }
+            self.troubleCheck = nil
+            guard self.admittedExit != nil else { return }
+            self.lastTroubleCheck = ProcessInfo.processInfo.systemUptime
+            self.verify(gen: gen, core: core)
         }
-        let limit = max(2.5, 2.5 * (doorSeconds[port] ?? 1))
-        let gen = generation
-        ask(through: door, of: running, urls: Self.witnessURLs.prefix(1), timeout: limit) { [weak self] ip, _ in
-            guard let self, gen == self.generation else { return }
-            let alive = ip == exit
-            self.gate.doorProbed(port, alive: alive)
-            if !alive {
-                self.log("\(door.kind) stopped answering: pages go through the other kind")
-                self.doorTrouble(port)
-            }
+        troubleCheck = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
+    }
+
+    func retryConnection() {
+        if gatewayWasReady, !gatewayReady {
+            gate.resumeListening()
+        } else if admittedExit != nil {
+            check(reason: "manual")
+        } else {
+            activate(ProfileStore.shared.active)
         }
     }
-
-    func restartCore() { activate(ProfileStore.shared.active) }
 
     /// A fresh core for the same server after a network change. Pages and forms stay as they
     /// are; new requests wait (LocalGate holds them) until the new core's kinds are verified
     /// again. If the new core does not start within 10 s the person sees it.
     func restartCore(keepingPages: Bool) {
         guard let profile = ProfileStore.shared.active else { return }
+        cancelScheduledChecks()
         generation += 1
+        verifyRound += 1
         let gen = generation
-        setOpen(false)
-        if case .verified(let ip) = state { state = .reconnecting(ip: ip) }
-        failingSince = Date()
-        lastDiagnosis = .distantPast
-        diagnosis = nil
-        retryDelay = 1
+        activeCore = nil
+        verifyAgain = false
+        setAdmission(nil)
+        routeState = .starting
         gate.setUpstream(nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-            guard let self, gen == self.generation, XrayEngine.current == nil else { return }
+            guard let self, gen == self.generation, self.activeCore == nil else { return }
             self.log("core did not restart within 10 s")
-            self.state = .failed(L("core.stuck"))
+            self.routeState = .failed(L("core.stuck"))
         }
         XrayEngine.start(links: profile.links) { [weak self] result in
             guard let self, gen == self.generation else { return }
             switch result {
             case .success(let running):
+                self.activeCore = running
                 self.gate.setUpstream(running)
-                self.verify(gen: gen)
+                self.verify(gen: gen, core: running)
             case .failure(let error):
                 self.log("core did not restart: \(error.localizedDescription)")
-                self.state = .failed(error.localizedDescription)
+                self.routeState = .failed(error.localizedDescription)
             }
         }
     }
 
-    private func verify(gen: Int) {
-        // One witness at a time; a check asked for meanwhile runs right after it, for the
-        // generation current THEN (a dropped check left the browser stuck after a switch).
+    private func verify(gen: Int, core: XrayEngine.Running, missingDoorDelay: TimeInterval = 30) {
+        // One round at a time. A queued request runs against the core current when this round finishes.
         guard !checking else {
             verifyAgain = true
             return
         }
+        retry?.cancel()
+        retry = nil
+        periodicCheck?.cancel()
+        periodicCheck = nil
         checking = true
-        let started = Date()
-        witnessKinds { [weak self] results in
+        verifyRound += 1
+        let round = verifyRound
+        let started = ProcessInfo.processInfo.systemUptime
+        RouteProbes.verify(core, expected: profile?.exitIPv4 ?? admittedExit, settleEarly: true) { [weak self] results in
             guard let self else { return }
             self.checking = false
-            if self.verifyAgain {
-                self.verifyAgain = false
-                if gen != self.generation, XrayEngine.current != nil {
-                    self.verify(gen: self.generation)
-                    return
-                }
+            let again = self.verifyAgain
+            self.verifyAgain = false
+            if gen == self.generation, round == self.verifyRound, self.activeCore?.id == core.id,
+                let profile = self.profile
+            {
+                self.applyProof(results, profile: profile, gen: gen, core: core, since: started, delay: missingDoorDelay)
             }
-            guard gen == self.generation, let profile = self.profile else { return }
-            guard let seen = self.admit(results, profile: profile) else {
-                if ExitVerdict.decide(results, expected: profile.exitIPv4) == .silent {
-                    self.noAnswer(results, profile: profile, gen: gen, since: started)
-                }
-                return
+            if again, let current = self.activeCore {
+                if case .mismatch = self.routeState { return }
+                self.verify(gen: self.generation, core: current)
             }
-            if case .verified = self.state {
-            } else {
-                self.log("exit check: \(seen) — " + Self.summary(results) + (self.isOpen ? "" : " — websites open"))
-            }
-            self.retryDelay = 1
-            self.diagnosis = nil
-            if profile.exitIPv4 == nil {
-                // A raw key names no exit: the first one seen is the profile's from now on, for
-                // every later check too (they read the stored profile).
-                var pinned = profile
-                pinned.exitIPv4 = seen
-                try? ProfileStore.shared.upsert(pinned)
-            }
-            self.scheduleRecheck(gen: gen, missing: results.contains { $0.ip == nil })
-            // The first time an exit address is seen, learn its time zone before the first page,
-            // so no page ever sees the phone's clock next to the server's address (Region).
-            let open = { [weak self] in
-                guard let self, gen == self.generation else { return }
-                self.setOpen(true)
-                self.state = .verified(ip: seen)
-            }
-            if !Region.shared.isKnown(seen), let session = self.witnessSession {
-                Region.shared.lookup(seen, through: session) { [weak self] zone in
-                    self?.log("time zone of the exit: " + (zone ?? "not known yet, pages see the phone's clock"))
-                    open()
-                }
-            } else {
+        }
+    }
+
+    private func applyProof(
+        _ results: [KindWitness], profile: ServerProfile, gen: Int, core: XrayEngine.Running,
+        since started: TimeInterval, delay: TimeInterval
+    ) {
+        let verdict = ExitVerdict.decide(results, expected: profile.exitIPv4 ?? admittedExit)
+        switch verdict {
+        case .silent, .unconfirmed:
+            let reached = verdict == .unconfirmed
+            let outcome = reached ? "insufficient agreement" : "no witness responded"
+            let elapsed = Int(ProcessInfo.processInfo.systemUptime - started)
+            // Missing evidence neither grants admission nor revokes a verified current route.
+            log("exit check: \(outcome) (\(elapsed) s), route \(admittedExit != nil ? "kept" : "waiting")")
+            let recent = max(started - 2, ProcessInfo.processInfo.systemUptime - 4)
+            let issue: VerificationIssue = reached
+                ? .noAgreement : .noReply(kinds: results.map(\.kind), websiteResponded: gate.heardWebsite(since: recent))
+            routeState = .reconnecting(issue)
+            scheduleRetry(gen: gen, core: core)
+        case .kindsDiffer(let list):
+            revokeAdmission()
+            log("exit check: split egress / differing addresses (\(list)) — websites closed")
+            routeState = .failed(String(format: L("exit.kindsDiffer"), list))
+            scheduleRetry(gen: gen, core: core)
+        case .mismatch(let kind, let expected, let seen):
+            revokeAdmission()
+            log("exit check: \(kind) leaves from \(seen), the profile's address is \(expected) — websites closed")
+            routeState = .mismatch(expected: expected, seen: seen)
+        case .open(let exit, let doors):
+            confirmExit(exit, doors: doors, results: results, profile: profile, gen: gen, core: core,
+                        since: started, delay: delay)
+        }
+    }
+
+    private func confirmExit(
+        _ exit: String, doors: [KindWitness], results: [KindWitness], profile: ServerProfile,
+        gen: Int, core: XrayEngine.Running, since started: TimeInterval, delay: TimeInterval
+    ) {
+        for door in doors { confirmedDoors[door.port] = door }
+        var verifiedDoors = confirmedDoors.values.sorted { $0.seconds < $1.seconds }
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "-preferkind"), i + 1 < args.count {
+            verifiedDoors = verifiedDoors.filter { $0.kind.contains(args[i + 1]) }
+                + verifiedDoors.filter { !$0.kind.contains(args[i + 1]) }
+        }
+        #endif
+        let observedAt = Dictionary(uniqueKeysWithValues: doors.map { ($0.port, started + $0.seconds) })
+        gate.setVerified(verifiedDoors.map { (port: $0.port, seconds: $0.seconds) }, observedAt: observedAt)
+        let proof = Self.summary(results)
+        if case .verified = routeState {
+            if proof != previousProof { log("kinds re-checked: " + proof) }
+        } else {
+            log("exit check: \(exit) — " + proof + (admittedExit != nil ? "" : " — websites open"))
+        }
+        previousProof = proof
+        retryDelay = 1
+        if profile.exitIPv4 == nil {
+            var pinned = profile
+            pinned.exitIPv4 = exit
+            try? ProfileStore.shared.upsert(pinned, updating: profile.id)
+        }
+        let round = verifyRound
+        let open = { [weak self] in
+            guard let self, gen == self.generation, round == self.verifyRound, self.activeCore?.id == core.id
+            else { return }
+            self.setAdmission(exit)
+            self.routeState = .verified(ip: exit)
+            self.scheduleRecheck(gen: gen, core: core, missing: results.contains { $0.ip == nil }, delay: delay)
+        }
+        if !Region.shared.isKnown(exit), let session = witnessSession {
+            Region.shared.lookup(exit, through: session) { [weak self] zone in
+                self?.log("time zone of the exit: " + (zone ?? "not known yet, pages see the phone's clock"))
                 open()
             }
+        } else {
+            open()
         }
     }
 
-    /// No kind answers. Nothing can leak (no direct path), so keep the core and the pages as
-    /// they are and keep asking; the core redials by itself. (Restarting the core here hung on a
-    /// dead path: Streisand, 20.11.)
-    private func noAnswer(_ results: [KindWitness], profile: ServerProfile, gen: Int, since started: Date) {
-        log("exit check: no answer through the server (\(Int(Date().timeIntervalSince(started))) s)")
-        if case .verified(let ip) = state {
-            state = .reconnecting(ip: ip)
-            failingSince = Date()
-        } else if case .starting = state {
-            state = .reconnecting(ip: profile.exitIPv4)
-            failingSince = activatedAt
-        }
-        // After 20 s of silence, and again every 2 minutes, say which kind does not get through
-        // from this network.
-        if Date().timeIntervalSince(failingSince) > 20, Date().timeIntervalSince(lastDiagnosis) > 120 {
-            describe(results, profile: profile)
-        }
+    private func scheduleRetry(gen: Int, core: XrayEngine.Running) {
+        retry?.cancel()
         let delay = retryDelay
         retryDelay = min(retryDelay * 2, 15)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, gen == self.generation else { return }
-            self.verify(gen: gen)
+        let round = verifyRound
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.generation, self.activeCore?.id == core.id, round == self.verifyRound
+            else { return }
+            self.verify(gen: gen, core: core)
         }
+        retry = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
     }
 
-    /// Apply a round of witnesses: the kinds that showed the profile's exit become the gate's
-    /// doors (fastest first). Another exit closes the gate hard until the person decides.
-    /// Returns the exit, or nil when the gate is not (or no longer) open for pages.
-    private func admit(_ results: [KindWitness], profile: ServerProfile) -> String? {
-        switch ExitVerdict.decide(results, expected: profile.exitIPv4) {
-        case .silent:
-            return nil
-        case .kindsDiffer(let list):
-            setOpen(false)
-            gate.setVerified([])
-            log("exit check: the kinds leave from different addresses (\(list)) — websites closed")
-            state = .failed(String(format: L("exit.kindsDiffer"), list))
-            return nil
-        case .mismatch(let kind, let expected, let seen):
-            setOpen(false)
-            gate.setVerified([])
-            log("exit check: \(kind) leaves from \(seen), the profile's address is \(expected) — websites closed")
-            state = .mismatch(expected: expected, seen: seen)
-            return nil
-        case .open(let exit, var doors):
-            #if DEBUG
-            // lab: `-preferkind TCP` (or UDP) puts that kind first, to measure pages through it
-            let args = ProcessInfo.processInfo.arguments
-            if let i = args.firstIndex(of: "-preferkind"), i + 1 < args.count {
-                doors = doors.filter { $0.kind.contains(args[i + 1]) } + doors.filter { !$0.kind.contains(args[i + 1]) }
-            }
-            #endif
-            gate.setVerified(doors.map { (port: $0.port, seconds: $0.seconds) })
-            for door in doors { doorSeconds[door.port] = door.seconds }
-            return exit
+    private func scheduleRecheck(gen: Int, core: XrayEngine.Running, missing: Bool, delay: TimeInterval) {
+        let round = verifyRound
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.generation, self.activeCore?.id == core.id, round == self.verifyRound
+            else { return }
+            self.verify(gen: gen, core: core, missingDoorDelay: missing ? min(delay * 2, 300) : 30)
         }
-    }
-
-    /// While the profile is open: a kind that did not answer is asked again (30 s, doubling to
-    /// 5 min) and joins once its own exit is seen; every kind is re-verified every 10 min.
-    /// Silent: the person sees nothing unless an exit changes (then the gate closes hard).
-    private func scheduleRecheck(gen: Int, missing: Bool, delay: TimeInterval = 30) {
-        guard recheckFor != gen || missing else { return }
-        recheckFor = gen
-        let wait = missing ? delay : 600
-        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
-            guard let self, gen == self.generation, self.isOpen, !self.checking else { return }
-            self.recheckFor = -1
-            self.recheck(gen: gen, delay: delay)
-        }
-    }
-
-    /// One silent round of witnesses for the running core.
-    private func recheck(gen: Int, delay: TimeInterval = 30) {
-        checking = true
-        witnessKinds { [weak self] results in
-            guard let self else { return }
-            self.checking = false
-            // A visible check asked for meanwhile (a switch, a resume) takes over.
-            if self.verifyAgain {
-                self.verifyAgain = false
-                self.verify(gen: self.generation)
-                return
-            }
-            guard gen == self.generation, self.isOpen, let profile = self.profile else { return }
-            if ExitVerdict.decide(results, expected: profile.exitIPv4) == .silent {
-                // Nothing answers any more: that is a reconnect the person should see.
-                self.check(reason: "silent")
-                return
-            }
-            guard self.admit(results, profile: profile) != nil else { return }
-            let before = self.recheckSummary
-            self.recheckSummary = Self.summary(results)
-            if before != self.recheckSummary { self.log("kinds re-checked: " + self.recheckSummary) }
-            let stillMissing = results.contains { $0.ip == nil }
-            self.scheduleRecheck(gen: gen, missing: stillMissing, delay: stillMissing ? min(delay * 2, 300) : 30)
-        }
+        periodicCheck = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + (missing ? delay : 600), execute: task)
     }
 
     private static func summary(_ results: [KindWitness]) -> String {
-        results.map { "\($0.kind) " + ($0.ip != nil ? String(format: "%.1f s", $0.seconds) : "no answer") }
-            .joined(separator: ", ")
+        results.map { r in
+            if r.ip != nil { return "\(r.kind) " + String(format: "%.1f s", r.seconds) }
+            if Set(r.witnesses).count > 1 { return "\(r.kind) split(\(Set(r.witnesses).sorted().joined(separator: "/")))" }
+            return "\(r.kind) no answer"
+        }.joined(separator: ", ")
     }
 
     /// Ask the exit's time zone again (Settings turned «server's clock» on for an exit not asked yet).
     func learnZone() {
-        guard case .verified(let ip) = state, !Region.shared.isKnown(ip), let session = witnessSession else { return }
+        guard case .verified(let ip) = routeState, !Region.shared.isKnown(ip), let session = witnessSession else { return }
         Region.shared.lookup(ip, through: session) { [weak self] zone in
             self?.log("time zone of the exit: " + (zone ?? "not known yet, pages see the phone's clock"))
         }
     }
 
-    /// A key placed into Documents/import-key.txt (first install by cable, lab runs) becomes a
-    /// profile and the file is deleted at once.
     private static func importProvisionedKey() {
         let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("import-key.txt")
@@ -478,83 +585,23 @@ final class TunnelController {
         }
     }
 
-    /// Plain words about which kind does not get through from this network (no extra probe: the
-    /// witness just asked every kind).
-    private func describe(_ results: [KindWitness], profile: ServerProfile) {
-        lastDiagnosis = Date()
-        let line = results.map { "\($0.kind): " + ($0.ip != nil ? L("diag.ok") : L("diag.fail")) }
-            .joined(separator: " · ")
-        let host = profile.management?.host ?? profile.exitIPv4 ?? ""
-        let udpOnly = results.count == 1 && results[0].kind.contains("UDP")
-        diagnosis = line + "\n" + String(format: L(udpOnly ? "diag.udpOnly" : "diag.none"), host)
-        log("diagnosis: " + line)
-    }
-
-    /// One witness request through each kind's own door of the running core: which kinds get
-    /// through from this network, from which address each leaves, and how fast.
-    private static let witnessURLs = ["https://checkip.amazonaws.com/", "https://api.ipify.org/"].compactMap(
-        URL.init(string:))
-
     func witnessKinds(_ done: @escaping ([KindWitness]) -> Void) {
-        guard let running = XrayEngine.current, !running.doors.isEmpty else {
+        guard let core = activeCore ?? XrayEngine.current else {
             done([])
             return
         }
-        let group = DispatchGroup()
-        var results = running.doors.map { KindWitness(kind: $0.kind, port: $0.port, ip: nil, seconds: 0) }
-        for (i, door) in running.doors.enumerated() {
-            group.enter()
-            ask(through: door, of: running, urls: Self.witnessURLs[...], timeout: 10) { ip, seconds in
-                if let ip { results[i] = KindWitness(kind: door.kind, port: door.port, ip: ip, seconds: seconds) }
-                group.leave()
-            }
-        }
-        group.notify(queue: .main) { done(results) }
+        witnessKinds(for: core, done: done)
     }
 
-    /// The exit address seen through one door of the core (the IP-echo services in turn), on main.
-    private func ask(
-        through door: XrayEngine.Door, of running: XrayEngine.Running, urls: ArraySlice<URL>,
-        timeout: TimeInterval, done: @escaping (String?, TimeInterval) -> Void
-    ) {
-        var proxy = ProxyConfiguration(
-            httpCONNECTProxy: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(door.port))!))
-        proxy.allowFailover = false
-        proxy.applyCredential(username: running.user, password: running.password)
-        let c = URLSessionConfiguration.ephemeral
-        c.proxyConfigurations = [proxy]
-        c.timeoutIntervalForRequest = timeout
-        c.timeoutIntervalForResource = timeout + 2
-        c.urlCache = nil
-        c.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: c)
-        let started = Date()
-        func attempt(_ rest: ArraySlice<URL>) {
-            guard let url = rest.first else {
-                session.finishTasksAndInvalidate()
-                DispatchQueue.main.async { done(nil, 0) }
-                return
-            }
-            session.dataTask(with: url) { data, response, error in
-                let text = data.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(
-                    in: .whitespacesAndNewlines)
-                if error == nil, (response as? HTTPURLResponse)?.statusCode == 200, let text, IPv4Address(text) != nil {
-                    let seconds = Date().timeIntervalSince(started)
-                    session.finishTasksAndInvalidate()
-                    DispatchQueue.main.async { done(text, seconds) }
-                } else {
-                    attempt(rest.dropFirst())
-                }
-            }.resume()
-        }
-        attempt(urls)
+    func witnessKinds(for core: XrayEngine.Running, done: @escaping ([KindWitness]) -> Void) {
+        RouteProbes.verify(core, expected: nil, settleEarly: false, done: done)
     }
 
     /// Accept a new exit address the person confirmed (e.g. the server moved).
     func acceptExit(_ ip: String) {
         guard var profile = ProfileStore.shared.active else { return }
         profile.exitIPv4 = ip
-        try? ProfileStore.shared.upsert(profile)
+        try? ProfileStore.shared.upsert(profile, updating: profile.id)
         activate(profile)
     }
 }

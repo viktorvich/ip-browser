@@ -1,10 +1,11 @@
-# The server — what IP Browser installs and how to read every message
+# The server — what IPSurf installs and how to read every message
 
 `Server/install.sh` is the whole server side. The app copies it to the server over SSH (a private temporary file of the login user) and runs it as root — directly, or through sudo with the password you typed; you can also run it yourself in your hosting provider's web console. It is idempotent: running `install` again keeps the server's keys and only adds a device.
 
 ```sh
 # from the app (over SSH):           [sudo] bash /tmp/ip-browser-install.XXXXXX install --device <name> --pubkey '<ssh-ed25519 …>' --endpoint <address you typed>
-# by hand in a web console:          curl -fsSLo ipb.sh https://raw.githubusercontent.com/viktorvich/ip-browser/installer-a49ff7d71a17/Server/install.sh && echo "a49ff7d71a17412a79cf09448dcd4e911f15e9112a20f74da64b443290f63010  ipb.sh" | sha256sum -c - && $(command -v sudo) bash ipb.sh install
+# published console installer:          curl -fsSLo ipb.sh https://raw.githubusercontent.com/viktorvich/ip-browser/installer-550034b28c79/Server/install.sh && echo "550034b28c79196fc449b1dfdf398d42706088ee09751b0ae2cf2c0afd5b7977  ipb.sh" | sha256sum -c - && $(command -v sudo) bash ipb.sh install
+# installer copied from this checkout: sudo bash install.sh install
 # management (the app does these):   /usr/local/sbin/ip-browser-manage add-device --device <name> | list-devices | revoke-device --device <name> | status | uninstall
 ```
 

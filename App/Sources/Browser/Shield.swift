@@ -81,14 +81,14 @@ enum Shield {
               for (const n of NAMES) lock(w, n, undefined);
               const c = w.navigator && w.navigator.credentials;
               if (c) {
-                const deny = () => Promise.reject(new w.DOMException('Passkeys are off in IP Browser', 'NotAllowedError'));
+                const deny = () => Promise.reject(new w.DOMException('Passkeys are off in IPSurf', 'NotAllowedError'));
                 for (const m of ['create', 'get']) {
                   const orig = c[m] && c[m].bind(c);
                   const f = {[m](options) { return (options && (options.publicKey || options.mediation === 'conditional')) ? deny() : (orig ? orig(options) : deny()); }}[m];
                   lock(c, m, c[m] ? like(f, c[m]) : f);
                 }
               }
-              // Location: IP Browser never asks iOS for it, and WebKit then leaves the page waiting
+              // Location: IPSurf never asks iOS for it, and WebKit then leaves the page waiting
               // forever. Answer as Safari does when location is not allowed: PERMISSION_DENIED at once.
               const G = w.Geolocation && w.Geolocation.prototype, GE = w.GeolocationPositionError;
               if (G && GE) {

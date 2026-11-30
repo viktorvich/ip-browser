@@ -1,1 +1,1 @@
-web browser,ip address,own ip,static ip,fixed ip,dedicated ip,own server,vps,server,bookmarks,tabs
+browser,web,ipbrowser,address,static,fixed,dedicated,server,vps,private,tabs,bookmarks,exit,remote

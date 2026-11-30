@@ -1,6 +1,6 @@
-# Contributing to IP Browser
+# Contributing to IPSurf
 
-Thank you for helping. IP Browser has one promise — **websites see only your server's address, and nothing leaves another
+Thank you for helping. IPSurf has one promise — **websites see only your server's address, and nothing leaves another
 way** — and every change is judged by it first.
 
 ## Ground rules

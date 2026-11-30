@@ -1,4 +1,4 @@
-// IP Browser: the page's clock in the time zone of the server's exit address.
+// IPSurf: the page's clock in the time zone of the server's exit address.
 // One function, applied to every window realm (by the shield) and to every script worker
 // made from a Blob (prefixed into its source). Called as zone(global, TZ, NATIVE, FTS, SRC):
 // NATIVE maps our functions to the source text of the native ones they stand for, so
@@ -131,13 +131,42 @@ function zone(g, TZ, NATIVE, FTS, SRC) {
     defP(RDTF.prototype, 'constructor', {value: DTF, writable: true, configurable: true, enumerable: false});
     defP(I, 'DateTimeFormat', {value: DTF, writable: true, configurable: true, enumerable: false});
 
-    // Date(): local components and zone-less date-time strings are the server's local time.
-    const tzRe = /(?:Z|GMT|UTC?|[ECMP][SD]T|[+-]\d\d:?\d\d)\s*(?:\([^)]*\))?\s*$/i, isoDay = /^\s*[+-]?\d{4,6}(?:-\d\d(?:-\d\d)?)?\s*$/;
+    // Date(): local components and zone-less date-time strings are interpreted directly in the
+    // server's time zone without ever passing through the device's local DST rules.
+    const tzRe = /(?:Z|GMT|UTC?|[ECMP][SD]T|[+-]\d\d:?\d\d)\s*(?:\([^)]*\))?\s*$/i;
+    const isoDay = /^\s*[+-]?\d{4,6}(?:-\d\d(?:-\d\d)?)?\s*$/;
+    const isoLocalRe = /^\s*([+-]?\d{4,6})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,9}))?)?\s*$/;
+    const slashLocalRe = /^\s*(\d{4})\/(\d{1,2})\/(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?\s*$/;
+    const execRe = g.RegExp.prototype.exec;
+    const localPartsToUtc = (y, mo, da, h, mi, se, ms) => {
+      if (mo < 1 || mo > 12 || da < 1 || da > 31 || h > 24 || mi > 59 || se > 59) return NaN;
+      if (h === 24 && (mi !== 0 || se !== 0 || ms !== 0)) return NaN;
+      const x = new RD(0);
+      apply(N.setUTCFullYear, x, [y, mo - 1, da]);
+      apply(N.setUTCHours, x, [h, mi, se, ms]);
+      const lt = T(x);
+      if (lt !== lt) return NaN;
+      // Verify the calendar day did not overflow (e.g. Feb 30).
+      if (h < 24 && (apply(N.getUTCMonth, x, []) !== mo - 1 || apply(N.getUTCDate, x, []) !== da)) return NaN;
+      return fromLocal(lt);
+    };
     const parse = {parse(s) {
       s = str(s);
+      if (!apply(test, tzRe, [s])) {
+        let m = apply(execRe, isoLocalRe, [s]);
+        if (m) {
+          const ms = m[7] ? num((m[7] + '000').slice(0, 3)) : 0;
+          return localPartsToUtc(num(m[1]), num(m[2]), num(m[3]), num(m[4]), num(m[5]), m[6] ? num(m[6]) : 0, ms);
+        }
+        m = apply(execRe, slashLocalRe, [s]);
+        if (m) {
+          const ms = m[7] ? num((m[7] + '000').slice(0, 3)) : 0;
+          return localPartsToUtc(num(m[1]), num(m[2]), num(m[3]), m[4] ? num(m[4]) : 0, m[5] ? num(m[5]) : 0, m[6] ? num(m[6]) : 0, ms);
+        }
+      }
       const t = apply(RDparse, RD, [s]);
       if (t !== t || apply(test, tzRe, [s]) || apply(test, isoDay, [s])) return t;
-      return fromLocal(t - apply(N.getTimezoneOffset, new RD(t), []) * 60000);   // read as the phone's local time, then as the server's
+      return fromLocal(t - apply(N.getTimezoneOffset, new RD(t), []) * 60000);
     }}.parse;
     const prim = v => {
       const e = v[g.Symbol.toPrimitive];

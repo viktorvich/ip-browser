@@ -26,8 +26,8 @@ import Network
 ///
 /// A connection the browser keeps open (HTTP/2) cannot be handed over: when a request through it
 /// hears nothing for longer than its door's patience while nothing at all comes through that door,
-/// the door is probed once (`doorStalled`); a door found dead stops carrying pages and its silent
-/// connections are closed, so WebKit opens new ones through a door that answers.
+/// the gate checks that channel's responsiveness and can reopen the stalled connection
+/// through an already verified, responding alternative.
 final class LocalGate {
     struct Upstream: Equatable {
         let port: Int
@@ -37,6 +37,30 @@ final class LocalGate {
         let patience: TimeInterval
     }
 
+    struct StallCheck {
+        let port: Int
+        let alternatives: [Int]
+        let timeout: TimeInterval
+    }
+
+    private struct PendingStall {
+        let id = UUID()
+        let started: TimeInterval
+    }
+
+    private struct StallCooldown {
+        let until: TimeInterval
+        let lastReply: TimeInterval
+    }
+
+    private enum ListenerProblem: Error { case unexpectedPort, cancelled, unresponsive }
+
+    private struct ListenerCheck {
+        let connection: NWConnection
+        let header: Data
+        let deadline: DispatchWorkItem
+    }
+
     enum Admission: Equatable {
         case through([Upstream])
         case wait, refuse
@@ -44,7 +68,8 @@ final class LocalGate {
 
     /// The IP-echo hosts, and the time-zone services asked once per exit address (Region).
     static let witnessHosts: Set<String> = [
-        "checkip.amazonaws.com:443", "api.ipify.org:443", "ipapi.co:443", "ipwho.is:443", "api.ip.sb:443",
+        "checkip.amazonaws.com:443", "api.ipify.org:443", "ipv4.icanhazip.com:443",
+        "ipapi.co:443", "ipwho.is:443", "api.ip.sb:443",
     ]
 
     /// How long a page's CONNECT waits for its profile's route to be verified.
@@ -52,6 +77,13 @@ final class LocalGate {
 
     private let queue = DispatchQueue(label: "app.ipbrowser.gate", qos: .userInitiated)
     private var listener: NWListener?
+    private var starting: ((Result<ProxyConfiguration, Error>) -> Void)?
+    private var inForeground = true
+    private var listening = false
+    private var listenerCheck: ListenerCheck?
+    private var reopenTask: DispatchWorkItem?
+    private var reopenDelay: TimeInterval = 0.25
+    var availabilityChanged: ((Bool) -> Void)?
     private var bridges: [UUID: Bridge] = [:]
     private let witnessPassword = UUID().uuidString + UUID().uuidString
     /// Browser credentials of this app run: Basic authorization -> profile.
@@ -67,61 +99,206 @@ final class LocalGate {
     private var latency: [Int: TimeInterval] = [:]
     private var held: [(bridge: Bridge, since: Date)] = []
     private(set) var port: NWEndpoint.Port?
-    /// Called on main when a door lost a connection (its port), or when no door could carry
-    /// one (nil).
+    /// A connection failed before the site answered, or no door could carry it (nil).
     var upstreamFailure: ((Int?) -> Void)?
-    /// Called on main when a request through a door heard nothing for too long: probe that door and
-    /// answer with `doorProbed`.
-    var doorStalled: ((Int) -> Void)?
-    private var probing: Set<Int> = []
-    /// A probe just proved the door alive (a slow site, not a dead path): no new probe until then.
-    private var aliveUntil: [Int: Date] = [:]
+    /// A running website stream is stalled. Probe independently of the exit audit.
+    var checkStall: ((StallCheck, @escaping (Set<Int>) -> Void) -> Void)?
+    private var suspended: [Int: TimeInterval] = [:]
+    private var deprioritized: [Int: TimeInterval] = [:]
+    private var pendingStalls: [Int: PendingStall] = [:]
+    private var cooldowns: [Int: StallCooldown] = [:]
+    private var siteReplies: [Int: TimeInterval] = [:]
+    private var availableDoors: [Int] {
+        let active = verified.filter { suspended[$0] == nil }
+        return active.filter { deprioritized[$0] == nil } + active.filter { deprioritized[$0] != nil }
+    }
     private var sweepScheduled = false
 
     func start(completion: @escaping (Result<ProxyConfiguration, Error>) -> Void) {
-        queue.async { [self] in
-            do {
-                let tcp = NWProtocolTCP.Options()
-                tcp.noDelay = true
-                let parameters = NWParameters(tls: nil, tcp: tcp)
-                parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-                parameters.allowLocalEndpointReuse = false
-                let listener = try NWListener(using: parameters)
-                self.listener = listener
-                var completed = false
-                listener.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready:
-                        guard !completed, let port = listener.port else { return }
-                        completed = true
-                        self.port = port
-                        let witness = Self.proxy(port: port, user: "witness", password: self.witnessPassword)
-                        DispatchQueue.main.async { completion(.success(witness)) }
-                    case .failed(let error):
-                        guard !completed else { return }
-                        completed = true
-                        DispatchQueue.main.async { completion(.failure(error)) }
-                    default: break
-                    }
-                }
-                listener.newConnectionHandler = { client in
-                    guard self.bridges.count < 160 else {
-                        client.cancel()
+        queue.async {
+            self.starting = completion
+            self.listen()
+        }
+    }
+
+    /// WebKit keeps the proxy's original endpoint and credential for the lifetime of its data store.
+    private func listen() {
+        guard inForeground else { return }
+        stopListening()
+        do {
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            let parameters = NWParameters(tls: nil, tcp: tcp)
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port ?? .any)
+            parameters.allowLocalEndpointReuse = true
+            let next = try NWListener(using: parameters)
+            listener = next
+            next.stateUpdateHandler = { [weak self, weak next] state in
+                guard let self, let next, self.listener === next else { return }
+                switch state {
+                case .ready:
+                    guard let bound = next.port, self.port == nil || self.port == bound else {
+                        self.listenerLost(ListenerProblem.unexpectedPort)
                         return
                     }
-                    let id = UUID()
-                    let bridge = Bridge(client: client, queue: self.queue, gate: self) { [weak self] in
-                        self?.bridges.removeValue(forKey: id)
+                    if self.port == nil { self.port = bound }
+                    self.reopenTask?.cancel()
+                    self.reopenTask = nil
+                    self.reopenDelay = 0.25
+                    self.setListening(true)
+                    self.finishStart(.success(Self.proxy(port: bound, user: "witness", password: self.witnessPassword)))
+                case .waiting:
+                    if self.port != nil {
+                        self.setListening(false)
+                        self.scheduleListen(after: 2)
                     }
-                    self.bridges[id] = bridge
-                    bridge.start()
+                case .failed(let error):
+                    self.listenerLost(error)
+                case .cancelled:
+                    self.listenerLost(ListenerProblem.cancelled)
+                default:
+                    break
                 }
-                listener.start(queue: self.queue)
-            } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+            next.newConnectionHandler = { [weak self, weak next] client in
+                guard let self, let next, self.listener === next, self.bridges.count < 160 else {
+                    client.cancel()
+                    return
+                }
+                let id = UUID()
+                let bridge = Bridge(client: client, queue: self.queue, gate: self) { [weak self] in
+                    self?.bridges.removeValue(forKey: id)
+                }
+                self.bridges[id] = bridge
+                bridge.start()
+            }
+            next.start(queue: queue)
+        } catch {
+            listenerLost(error)
+        }
+    }
+
+    private func finishStart(_ result: Result<ProxyConfiguration, Error>) {
+        guard let done = starting else { return }
+        starting = nil
+        DispatchQueue.main.async { done(result) }
+    }
+
+    private func setListening(_ value: Bool) {
+        guard value != listening else { return }
+        listening = value
+        DispatchQueue.main.async { [weak self] in self?.availabilityChanged?(value) }
+    }
+
+    private func stopListening() {
+        cancelListenerCheck()
+        reopenTask?.cancel()
+        reopenTask = nil
+        let previous = listener
+        listener = nil
+        previous?.cancel()
+        setListening(false)
+    }
+
+    private func listenerLost(_ error: Error) {
+        stopListening()
+        if port == nil {
+            finishStart(.failure(error))
+            return
+        }
+        scheduleListen(after: reopenDelay)
+        reopenDelay = min(reopenDelay * 2, 8)
+    }
+
+    private func scheduleListen(after delay: TimeInterval) {
+        guard inForeground, reopenTask == nil else { return }
+        let task = DispatchWorkItem { [weak self] in self?.listen() }
+        reopenTask = task
+        queue.asyncAfter(deadline: .now() + delay, execute: task)
+    }
+
+    /// Keep the published endpoint available while WebKit has work in the background.
+    /// When the app returns, check our actual accept path before trusting listener state.
+    func setForeground(_ value: Bool) {
+        queue.async {
+            guard self.inForeground != value else { return }
+            self.inForeground = value
+            if value {
+                self.checkListener()
+            } else {
+                self.cancelListenerCheck()
+                self.reopenTask?.cancel()
+                self.reopenTask = nil
             }
         }
     }
+
+    func resumeListening() {
+        queue.async {
+            guard !self.listening else { return }
+            self.checkListener()
+        }
+    }
+
+    private func checkListener() {
+        guard inForeground, listenerCheck == nil else { return }
+        guard let port, listener != nil else {
+            listen()
+            return
+        }
+        setListening(false)
+        // Send only a fresh marker. The check can succeed solely when our own Bridge sees it.
+        // A TCP connection or bytes returned by an unrelated listener do not establish readiness.
+        let header = Data("IPSurf listener \(UUID().uuidString)".utf8)
+        let connection = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+        let deadline = DispatchWorkItem { [weak self, weak connection] in
+            guard let self, let connection, self.listenerCheck?.connection === connection else { return }
+            self.listenerLost(ListenerProblem.unresponsive)
+        }
+        listenerCheck = ListenerCheck(connection: connection, header: header, deadline: deadline)
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let self, let connection, self.listenerCheck?.connection === connection else { return }
+            switch state {
+            case .ready:
+                connection.send(content: header + Data("\r\n\r\n".utf8), completion: .idempotent)
+            case .waiting(.posix(.ECONNREFUSED)), .failed(.posix(.ECONNREFUSED)):
+                // A refused loopback connection has already proved the port is not accepting.
+                // Network may leave the connection in .waiting indefinitely.
+                self.listen()
+            case .failed(let error):
+                self.listenerLost(error)
+            default:
+                break
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 1, execute: deadline)
+        connection.start(queue: queue)
+    }
+
+    private func cancelListenerCheck() {
+        let check = listenerCheck
+        listenerCheck = nil
+        check?.deadline.cancel()
+        check?.connection.cancel()
+    }
+
+    fileprivate func acceptListenerCheck(_ header: Data) -> Bool {
+        guard let check = listenerCheck, check.header == header else { return false }
+        cancelListenerCheck()
+        reopenTask?.cancel()
+        reopenTask = nil
+        setListening(true)
+        return true
+    }
+
+    #if DEBUG
+    func interruptListenerForTesting(reportFailure: Bool = true) {
+        queue.async {
+            if !reportFailure { self.listener?.stateUpdateHandler = nil }
+            self.listener?.cancel()
+        }
+    }
+    #endif
 
     private static func proxy(port: NWEndpoint.Port, user: String, password: String) -> ProxyConfiguration {
         var proxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: "127.0.0.1", port: port))
@@ -166,33 +343,30 @@ final class LocalGate {
             self.authorization = running?.authorization ?? ""
             self.verified = []
             self.latency = [:]
-            self.probing = []
-            self.aliveUntil = [:]
+            self.suspended = [:]
+            self.deprioritized = [:]
+            self.pendingStalls = [:]
+            self.cooldowns = [:]
+            self.siteReplies = [:]
             if running == nil { self.closeAll(includingWitness: true) }
         }
     }
 
     /// The doors whose exit the witness saw as the profile's address, fastest first, with the
     /// time the witness took through each.
-    func setVerified(_ list: [(port: Int, seconds: TimeInterval)]) {
+    func setVerified(_ list: [(port: Int, seconds: TimeInterval)], observedAt: [Int: TimeInterval] = [:]) {
         queue.async {
             let known = list.filter { item in self.doors.contains { $0.port == item.port } }
             self.verified = known.map(\.port)
+            // A proof collected before suspension cannot restore the door just because it arrived later.
+            self.suspended = self.suspended.filter { port, since in
+                self.verified.contains(port) && (observedAt[port] ?? 0) <= since
+            }
+            self.deprioritized = self.deprioritized.filter { port, since in
+                self.verified.contains(port) && (observedAt[port] ?? 0) <= since
+            }
             self.latency = Dictionary(known.map { ($0.port, $0.seconds) }, uniquingKeysWith: { first, _ in first })
             self.release()
-            self.sweep()
-        }
-    }
-
-    /// The verdict of the probe asked for by `doorStalled`.
-    func doorProbed(_ port: Int, alive: Bool) {
-        queue.async {
-            self.probing.remove(port)
-            if alive {
-                self.aliveUntil[port] = Date().addingTimeInterval(60)
-                return
-            }
-            if let i = self.verified.firstIndex(of: port), self.verified.count > 1 { self.verified.remove(at: i) }
             self.sweep()
         }
     }
@@ -206,31 +380,74 @@ final class LocalGate {
         }
     }
 
-    /// The committed connections, door by door: a door the witness no longer trusts loses its silent
-    /// connections (while another door is trusted); a trusted door through which a request heard
-    /// nothing for longer than its patience, and nothing else came either, is probed.
+    /// Recent site traffic distinguishes a silent check from a silent route.
+    func heardWebsite(since: TimeInterval) -> Bool {
+        queue.sync { siteReplies.values.contains { $0 >= since } }
+    }
+
+    fileprivate func siteAnswered(on port: Int) {
+        guard verified.contains(port) else { return }
+        siteReplies[port] = ProcessInfo.processInfo.systemUptime
+        deprioritized.removeValue(forKey: port)
+    }
+
     private func sweep() {
         let now = Date()
+        let uptime = ProcessInfo.processInfo.systemUptime
         var byPort: [Int: [Bridge]] = [:]
-        for bridge in bridges.values { if let port = bridge.committedPort { byPort[port, default: []].append(bridge) } }
+        for bridge in bridges.values where !bridge.isWitness {
+            if let port = bridge.committedPort { byPort[port, default: []].append(bridge) }
+        }
         guard !byPort.isEmpty else { return }
+        let available = availableDoors
         for (port, list) in byPort {
             let patience = Self.patience(after: latency[port])
-            if !verified.contains(port) {
-                guard !verified.isEmpty else { continue }
+            if !available.contains(port) {
+                guard !available.isEmpty else { continue }
                 for bridge in list where now.timeIntervalSince(bridge.heardAt) > patience { bridge.stop() }
                 continue
             }
+            let alternatives = available.filter { $0 != port }
             let heard = list.map(\.heardAt).max() ?? .distantPast
-            guard verified.count > 1, !probing.contains(port), (aliveUntil[port] ?? .distantPast) < now,
+            guard pendingStalls[port] == nil,
                 let asked = list.compactMap(\.askedAt).min(),
-                now.timeIntervalSince(max(heard, asked)) > max(2, patience)
+                now.timeIntervalSince(max(heard, asked)) > max(2, patience),
+                let probe = checkStall
             else { continue }
-            probing.insert(port)
-            if let i = verified.firstIndex(of: port) { verified.append(verified.remove(at: i)) }
-            DispatchQueue.main.async { self.doorStalled?(port) }
+            let lastReply = siteReplies[port] ?? 0
+            if let cooldown = cooldowns[port], uptime < cooldown.until, lastReply <= cooldown.lastReply { continue }
+            let pending = PendingStall(started: uptime)
+            pendingStalls[port] = pending
+            let timeout = min(8, max(2.5, 2.5 * (latency[port] ?? 1)))
+            let check = StallCheck(port: port, alternatives: alternatives, timeout: timeout)
+            DispatchQueue.main.async { [weak self] in
+                probe(check) { responding in
+                    self?.queue.async { [weak self] in self?.applyStall(check, pending: pending, responding: responding) }
+                }
+            }
         }
         scheduleSweep()
+    }
+
+    private func applyStall(_ check: StallCheck, pending: PendingStall, responding: Set<Int>) {
+        let port = check.port
+        guard pendingStalls[port]?.id == pending.id else { return }
+        pendingStalls.removeValue(forKey: port)
+        let lastReply = siteReplies[port] ?? 0
+        let healthy = responding.contains(port) || lastReply >= pending.started
+        // A successful check cools down this stall. Subsequent site bytes allow a new stall to be checked.
+        cooldowns[port] = StallCooldown(
+            until: ProcessInfo.processInfo.systemUptime + (healthy ? 60 : 5), lastReply: lastReply)
+        guard !healthy, availableDoors.contains(port) else { return }
+        let canSwitch = availableDoors.contains { other in
+            other != port && (responding.contains(other) || (siteReplies[other] ?? 0) >= pending.started)
+        }
+        if canSwitch {
+            suspended[port] = ProcessInfo.processInfo.systemUptime
+            release()
+            sweep()
+        }
+        DispatchQueue.main.async { [weak self] in self?.upstreamFailure?(canSwitch ? port : nil) }
     }
 
     /// The profile the tunnel runs for, open or still being verified (nil = none). Every
@@ -250,7 +467,7 @@ final class LocalGate {
     /// A door lost a connection before the site answered through it: try it last from now on
     /// and let the witness look at it.
     fileprivate func doorFailed(_ port: Int) {
-        if let i = verified.firstIndex(of: port), verified.count > 1 { verified.append(verified.remove(at: i)) }
+        if verified.contains(port) { deprioritized[port] = ProcessInfo.processInfo.systemUptime }
         DispatchQueue.main.async { self.upstreamFailure?(port) }
     }
 
@@ -268,7 +485,7 @@ final class LocalGate {
 
     /// Held CONNECTs go on once their profile is open with a verified door (or are refused).
     private func release() {
-        guard !held.isEmpty, open, !verified.isEmpty else { return }
+        guard !held.isEmpty, open, !availableDoors.isEmpty else { return }
         let waiting = held
         held.removeAll()
         for item in waiting { item.bridge.admit() }
@@ -293,7 +510,7 @@ final class LocalGate {
     fileprivate func admission(witness: Bool, profile: UUID?, mayWait: Bool) -> Admission {
         Self.admission(
             witness: witness, profile: profile, mayWait: mayWait, activeProfile: self.profile, open: open,
-            doors: doors.map(\.port), verified: verified, latency: latency, authorization: authorization)
+            doors: doors.map(\.port), verified: availableDoors, latency: latency, authorization: authorization)
     }
 
     /// The admission rule itself, without state (unit-tested).
@@ -358,6 +575,8 @@ private final class Bridge {
         /// The core accepted the CONNECT: what the browser sent goes to this door too.
         var accepted = false
         var sent = 0
+        var sending = false
+        var patienceArmed = false
         init(upstream: LocalGate.Upstream, connection: NWConnection) {
             self.upstream = upstream
             self.connection = connection
@@ -374,9 +593,11 @@ private final class Bridge {
     private var stopped = false
     private var waited = false
     private var target = ""
-    /// What the browser sent before a door was committed (replayed through the next door).
+    /// What the browser sent before a door was committed (bounded to `replayLimit`; replayed only while safe).
     private var pending = Data()
     private var replayable = true
+    private var singleRecipient = false
+    private var readPaused = false
     /// A door that closed before answering was given one more try (when it was the only one left).
     private var retried = false
     private var candidates: [LocalGate.Upstream] = []
@@ -434,6 +655,10 @@ private final class Bridge {
     }
 
     private func request(header: Data.SubSequence, remainder: Data.SubSequence) {
+        if remainder.isEmpty, gate?.acceptListenerCheck(header) == true {
+            stop()
+            return
+        }
         guard let text = String(data: header, encoding: .utf8) else {
             reject(400)
             return
@@ -546,22 +771,34 @@ private final class Bridge {
             }
         }
         connection.start(queue: queue)
-        armPatience(attempt)
     }
 
-    /// A TLS site answers the ClientHello at once; a door silent for longer than its patience gets
-    /// the next door alongside (never for other protocols: their request could reach the site twice).
+    /// A TLS site answers the ClientHello at once; a door silent for longer than its patience
+    /// after receiving the handshake gets the next door alongside (never for other protocols).
     private func armPatience(_ attempt: Attempt) {
+        guard !attempt.patienceArmed else { return }
+        attempt.patienceArmed = true
         queue.asyncAfter(deadline: .now() + attempt.upstream.patience) { [weak self, weak attempt] in
-            guard let self, let attempt, !self.stopped, self.committed == nil, self.attempts.last === attempt else {
+            guard let self, let attempt, !self.stopped, self.committed == nil, !self.singleRecipient,
+                self.attempts.last === attempt
+            else {
                 return
             }
-            if self.pending.isEmpty {
-                self.armPatience(attempt)
-                return
-            }  // the browser has not asked yet
-            if LocalGate.isHandshakeOnly(self.pending) { self.tryNextDoor() }
+            if self.replayable, LocalGate.isHandshakeOnly(self.pending) { self.tryNextDoor() }
         }
+    }
+
+    /// Guarantee a single upstream recipient whenever non-handshake bytes arrive (or buffer reaches its limit):
+    /// cancel any parallel speculative door BEFORE those bytes can ever be sent to more than one door.
+    private func enforceSingleRecipient(disableReplay: Bool) {
+        singleRecipient = true
+        if disableReplay { replayable = false }
+        guard attempts.count > 1 else { return }
+        let keeper = attempts.first(where: { $0.accepted }) ?? attempts[0]
+        for other in attempts where other !== keeper {
+            other.connection.cancel()
+        }
+        attempts = [keeper]
     }
 
     /// The core's own reply to the CONNECT («200» comes before it reached anything).
@@ -641,9 +878,11 @@ private final class Bridge {
         }
         attempts = [attempt]
         pending = Data()
+        attempt.sent = 0
         committedPort = attempt.upstream.port
         heardAt = Date()
         askedAt = nil
+        if !isWitness { gate?.siteAnswered(on: attempt.upstream.port) }
         gate?.scheduleSweep()
         #if DEBUG
         if !isWitness { print("IPB_GATE \(target) committed to door \(attempt.upstream.port)") }
@@ -656,14 +895,31 @@ private final class Bridge {
                     self.stop()
                     return
                 }
+                self.resumeClientReadIfNeeded()
                 self.relayAnswers(from: attempt.connection)
             })
     }
 
     // MARK: bytes
 
-    /// What the browser sends: kept for a replay until a door is committed, then relayed.
+    private func shouldPauseClientRead() -> Bool {
+        if pending.count >= Self.replayLimit { return true }
+        if !replayable, attempts.contains(where: { $0.sending }) { return true }
+        return false
+    }
+
+    private func resumeClientReadIfNeeded() {
+        guard !stopped, readPaused else { return }
+        if committed != nil || !shouldPauseClientRead() {
+            readPaused = false
+            readClient()
+        }
+    }
+
+    /// What the browser sends: bounded handshake/replay buffer with backpressure until a door commits,
+    /// and strict single-recipient forwarding once non-handshake application data arrives.
     private func readClient() {
+        guard !stopped, !readPaused else { return }
         client.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, error in
             guard let self, !self.stopped else { return }
             if let data, !data.isEmpty {
@@ -673,28 +929,68 @@ private final class Bridge {
                         content: data,
                         completion: .contentProcessed { [weak self] error in
                             guard let self, !self.stopped else { return }
-                            if error != nil { self.stop() } else { self.readClient() }
+                            if error != nil || done { self.stop() } else { self.readClient() }
                         })
                     return
                 }
                 self.pending.append(data)
-                if self.pending.count > Self.replayLimit { self.replayable = false }
+                let overLimit = self.pending.count > Self.replayLimit
+                let handshakeOnly = !overLimit && LocalGate.isHandshakeOnly(self.pending)
+                if overLimit || !handshakeOnly {
+                    // Non-handshake bytes must never go to two parallel doors; if they are also not
+                    // replay-safe (or exceed the replay buffer), forbid all future replays too.
+                    let canStillReplay = !overLimit && self.attempts.count <= 1 && LocalGate.isReplaySafe(self.pending)
+                    self.enforceSingleRecipient(disableReplay: !canStillReplay)
+                }
                 for attempt in self.attempts where attempt.accepted { self.forward(to: attempt) }
+                if done || error != nil {
+                    self.stop()
+                    return
+                }
+                if self.shouldPauseClientRead() {
+                    self.readPaused = true
+                    return
+                }
+                self.readClient()
+                return
             }
             if done || error != nil { self.stop() } else { self.readClient() }
         }
     }
 
-    /// Bring a door up to date with what the browser has sent so far.
+    /// Bring a door up to date with what the browser has sent so far, applying write backpressure.
     private func forward(to attempt: Attempt) {
-        guard pending.count > attempt.sent else { return }
+        guard !attempt.sending, pending.count > attempt.sent else { return }
+        if attempts.count > 1, !LocalGate.isHandshakeOnly(pending) {
+            enforceSingleRecipient(disableReplay: true)
+            guard attempts.contains(where: { $0 === attempt }) else { return }
+        }
         let chunk = pending.subdata(in: attempt.sent..<pending.count)
-        attempt.sent = pending.count
+        if !replayable, attempts.count == 1 {
+            // Single-recipient non-replayable stream: release sent bytes immediately so pending stays bounded.
+            pending.removeAll(keepingCapacity: false)
+            attempt.sent = 0
+        } else {
+            attempt.sent = pending.count
+        }
+        attempt.sending = true
+        if !singleRecipient, replayable, LocalGate.isHandshakeOnly(pending) {
+            armPatience(attempt)
+        }
         attempt.connection.send(
             content: chunk,
             completion: .contentProcessed { [weak self, weak attempt] error in
-                guard let self, let attempt, error != nil, self.committed !== attempt else { return }
-                self.lost(attempt)
+                guard let self, let attempt, !self.stopped else { return }
+                attempt.sending = false
+                if error != nil {
+                    if self.committed !== attempt { self.lost(attempt) } else { self.stop() }
+                    return
+                }
+                if self.committed == nil, self.attempts.contains(where: { $0 === attempt }), self.pending.count > attempt.sent {
+                    self.forward(to: attempt)
+                } else {
+                    self.resumeClientReadIfNeeded()
+                }
             })
     }
 
@@ -705,6 +1001,7 @@ private final class Bridge {
             if let data, !data.isEmpty {
                 self.heardAt = Date()
                 self.askedAt = nil
+                if !self.isWitness, let port = self.committedPort { self.gate?.siteAnswered(on: port) }
                 self.client.send(
                     content: data,
                     completion: .contentProcessed { [weak self] sendError in

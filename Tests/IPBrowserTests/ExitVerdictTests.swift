@@ -51,4 +51,34 @@ final class ExitVerdictTests: XCTestCase {
             ExitVerdict.decide([seen("HOP", 1, "198.51.100.7"), seen("XHTTP", 2, "198.51.100.7")], expected: first),
             .mismatch(kind: "HOP", expected: "203.0.113.10", seen: "198.51.100.7"))
     }
+
+    func testSplitEgressWithinSingleDoorIsRejected() {
+        let split = KindWitness(
+            kind: "UDP", port: 1, ip: nil, seconds: 0.7, witnesses: ["203.0.113.10", "198.51.100.7"])
+        let verdict = ExitVerdict.decide([split], expected: "203.0.113.10")
+        guard case .kindsDiffer(let detail) = verdict else { return XCTFail("expected kindsDiffer, got \(verdict)") }
+        XCTAssertTrue(detail.contains("203.0.113.10"))
+        XCTAssertTrue(detail.contains("198.51.100.7"))
+    }
+
+    func testSingleWitnessDistinguishesInsufficientConfirmation() {
+        let oneOnly = KindWitness(kind: "UDP", port: 1, ip: nil, seconds: 0, witnesses: ["203.0.113.10"])
+        XCTAssertEqual(ExitVerdict.decide([oneOnly], expected: "203.0.113.10"), .unconfirmed)
+    }
+
+    func testTwoMatchingAnswersFinishBeforeAThirdService() {
+        var round = WitnessRound(requests: 3)
+        XCTAssertFalse(round.receive("203.0.113.10", reached: true))
+        XCTAssertTrue(round.receive("203.0.113.10", reached: true))
+        XCTAssertEqual(round.agreedIP, "203.0.113.10")
+        XCTAssertFalse(round.receive(nil, reached: false))
+    }
+
+    func testKnownConflictClosesEvenWhenAnotherDoorHasConsensus() {
+        let lead = seen("HOP", 1, "203.0.113.10")
+        let other = KindWitness(kind: "XHTTP", port: 2, ip: nil, seconds: 1, witnesses: ["198.51.100.7"])
+        guard case .kindsDiffer = ExitVerdict.decide([lead, other], expected: "203.0.113.10") else {
+            return XCTFail("conflicting observation should keep the browser closed")
+        }
+    }
 }

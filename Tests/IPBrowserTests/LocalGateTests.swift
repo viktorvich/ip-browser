@@ -48,7 +48,7 @@ private final class FakeDoor {
     }
 
     private func readHead(_ connection: NWConnection, _ buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, _ in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, error in
             guard let self else { return }
             var buffer = buffer
             if let data { buffer.append(data) }
@@ -58,17 +58,17 @@ private final class FakeDoor {
                 let rest = Data(buffer[range.upperBound...])
                 if !rest.isEmpty { self.handle(connection, rest) }
                 self.readBody(connection)
-            } else if !done {
+            } else if !done, error == nil {
                 self.readHead(connection, buffer)
             }
         }
     }
 
     private func readBody(_ connection: NWConnection) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, _ in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, error in
             guard let self else { return }
             if let data, !data.isEmpty { self.handle(connection, data) }
-            if !done { self.readBody(connection) }
+            if !done, error == nil { self.readBody(connection) }
         }
     }
 
@@ -118,26 +118,30 @@ private final class Client {
 
     func send(_ data: Data) { connection.send(content: data, completion: .idempotent) }
 
-    /// What arrived since the last call, or nil if nothing came within the time.
-    func receive(within seconds: TimeInterval) async -> Data? {
-        let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline {
-            let taken: Data = queue.sync {
+    /// Wait for a complete reply even when TCP splits it across receives.
+    func receive(within seconds: TimeInterval, until complete: (Data) -> Bool = { !$0.isEmpty }) async -> Data? {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            let taken: Data? = queue.sync {
+                guard complete(buffer) else { return nil }
                 defer { buffer.removeAll() }
                 return buffer
             }
-            if !taken.isEmpty {
-                // the rest of a burst
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                return taken
-                    + queue.sync {
-                        defer { buffer.removeAll() }
-                        return buffer
-                    }
-            }
+            if let taken { return taken }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
         return nil
+    }
+
+    func receiveHead() async -> String {
+        let end = Data("\r\n\r\n".utf8)
+        let reply = await receive(within: 5) { $0.range(of: end) != nil }
+        return reply.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    }
+
+    func receiveAnswer(to request: Data, within seconds: TimeInterval) async -> Data? {
+        let size = "ANSWER:".utf8.count + request.count
+        return await receive(within: seconds) { $0.count >= size }
     }
 
     func close() { connection.cancel() }
@@ -172,6 +176,67 @@ final class LocalGateTests: XCTestCase {
         doors.forEach { $0.stop() }
     }
 
+    func testListenerReopensThePublishedPort() async throws {
+        try await assertListenerReopens { self.gate.interruptListenerForTesting() }
+    }
+
+    func testForegroundReopensListenerWithoutAnErrorCallback() async throws {
+        try await assertListenerReopens {
+            self.gate.interruptListenerForTesting(reportFailure: false)
+            self.gate.setForeground(false)
+            self.gate.setForeground(true)
+        }
+    }
+
+    func testListenerStillCarriesNewRequestsWhileTheAppIsBackgrounded() async throws {
+        _ = try await core([(.answers, 0.5)])
+        gate.setForeground(false)
+        let (client, head) = await connect("example.com:80")
+        defer { client.close() }
+        XCTAssertTrue(head.hasPrefix("HTTP/1.1 200"), head)
+        let request = Data("GET /redirect-target HTTP/1.1\r\nHost: example.com\r\n\r\n".utf8)
+        client.send(request)
+        let reply = await client.receiveAnswer(to: request, within: 3)
+        XCTAssertEqual(reply, Data("ANSWER:".utf8) + request)
+        gate.setForeground(true)
+    }
+
+    private func assertListenerReopens(after interruption: () -> Void) async throws {
+        _ = try await core([(.answers, 0.5)])
+        let port = try XCTUnwrap(gate.port)
+        let (existing, head) = await connect("example.com:80")
+        defer { existing.close() }
+        XCTAssertTrue(head.hasPrefix("HTTP/1.1 200"), head)
+        let ping = Data("GET /first HTTP/1.1\r\nHost: example.com\r\n\r\n".utf8)
+        existing.send(ping)
+        let originalReply = await existing.receiveAnswer(to: ping, within: 3)
+        XCTAssertEqual(originalReply, Data("ANSWER:".utf8) + ping)
+
+        let reopened = expectation(description: "the same listener endpoint becomes available")
+        await MainActor.run {
+            var offlineSeen = false
+            gate.availabilityChanged = { ready in
+                if !ready { offlineSeen = true }
+                if ready, offlineSeen { reopened.fulfill() }
+            }
+        }
+        interruption()
+        await fulfillment(of: [reopened], timeout: 8)
+        XCTAssertEqual(gate.port, port)
+
+        existing.send(ping)
+        let continuedReply = await existing.receiveAnswer(to: ping, within: 3)
+        XCTAssertEqual(continuedReply, Data("ANSWER:".utf8) + ping)
+
+        let (new, nextHead) = await connect("example.com:80")
+        defer { new.close() }
+        XCTAssertTrue(nextHead.hasPrefix("HTTP/1.1 200"), nextHead)
+        let next = Data("GET /second HTTP/1.1\r\nHost: example.com\r\n\r\n".utf8)
+        new.send(next)
+        let recoveredReply = await new.receiveAnswer(to: next, within: 3)
+        XCTAssertEqual(recoveredReply, Data("ANSWER:".utf8) + next)
+    }
+
     /// Doors in the order given, each verified with the witness time given.
     private func core(_ list: [(FakeDoor.Behaviour, TimeInterval)]) async throws -> [FakeDoor] {
         var made: [FakeDoor] = []
@@ -196,7 +261,7 @@ final class LocalGateTests: XCTestCase {
             Data(
                 "CONNECT \(target) HTTP/1.1\r\nHost: \(target)\r\nProxy-Authorization: \(authorization ?? self.authorization)\r\n\r\n"
                     .utf8))
-        let head = await client.receive(within: 3).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let head = await client.receiveHead()
         return (client, head)
     }
 
@@ -210,7 +275,7 @@ final class LocalGateTests: XCTestCase {
         let hello = Data([0x16, 0x03, 0x01, 0x00, 0x04, 1, 2, 3, 4])
         let sent = Date()
         client.send(hello)
-        let answer = await client.receive(within: 6)
+        let answer = await client.receiveAnswer(to: hello, within: 6)
         let elapsed = Date().timeIntervalSince(sent)
         XCTAssertEqual(answer, Data("ANSWER:".utf8) + hello)
         XCTAssertGreaterThan(elapsed, 1.3, "the first door had its patience (1.5 s)")
@@ -236,7 +301,7 @@ final class LocalGateTests: XCTestCase {
         client.send(request)
         // Plain HTTP cannot use the TLS patience timer: success here requires handling
         // the first door's close. Bound the operation, not the shared runner's scheduling.
-        let answer = await client.receive(within: 4)
+        let answer = await client.receiveAnswer(to: request, within: 4)
         XCTAssertEqual(answer, Data("ANSWER:".utf8) + request)
         XCTAssertEqual(closing.received, request, "the first door received the request before closing")
         XCTAssertEqual(good.received, request, "the replacement door received the request exactly once")
@@ -283,7 +348,7 @@ final class LocalGateTests: XCTestCase {
         XCTAssertTrue(head.hasPrefix("HTTP/1.1 200"), head)
         let hello = Data([0x16, 0x03, 0x01, 0x00, 0x02, 7, 7])
         client.send(hello)
-        let answer = await client.receive(within: 3)
+        let answer = await client.receiveAnswer(to: hello, within: 3)
         XCTAssertEqual(answer, Data("ANSWER:".utf8) + hello)
         client.close()
     }
@@ -335,7 +400,7 @@ final class LocalGateTests: XCTestCase {
         XCTAssertNil(early, "held, not refused")
         gate.setProfile(profile, open: true)
         gate.setVerified([(port: door.port, seconds: 1)])
-        let head = await client.receive(within: 3).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let head = await client.receiveHead()
         XCTAssertTrue(head.hasPrefix("HTTP/1.1 200"), head)
         client.close()
     }
@@ -357,6 +422,33 @@ final class LocalGateTests: XCTestCase {
         XCTAssertEqual(admit(witness: true, nil).ports, [2, 1], "the witness may use every door, verified first")
         XCTAssertEqual(LocalGate.patience(after: nil), 3)
         XCTAssertEqual(LocalGate.patience(after: 10), 6)
+    }
+
+    /// Parallel speculative TLS attempts must collapse to a SINGLE recipient before any non-handshake
+    /// application data (e.g. TLS 1.3 0-RTT early data) is forwarded.
+    func testParallelAttemptsNeverDuplicateApplicationData() async throws {
+        let (silent1, silent2) = try await core([(.silent, 0.5), (.silent, 1.0)]).pair
+        let (client, head) = await connect()
+        defer { client.close() }
+        XCTAssertTrue(head.hasPrefix("HTTP/1.1 200"), head)
+        let hello = Data([0x16, 0x03, 0x01, 0x00, 0x04, 1, 2, 3, 4])
+        client.send(hello)
+        // Both doors must already hold the ClientHello before application data arrives.
+        let deadline = ProcessInfo.processInfo.systemUptime + 4
+        while silent2.received.count < hello.count, ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        guard silent1.received == hello, silent2.received == hello else {
+            XCTFail("Both speculative attempts must receive the complete TLS handshake")
+            return
+        }
+        // Now send a TLS application-data record (0x17) carrying a non-idempotent payload.
+        let appData = Data([0x17, 0x03, 0x03, 0x00, 0x04]) + Data("PAY!".utf8)
+        client.send(appData)
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let got1 = silent1.received.range(of: Data("PAY!".utf8)) != nil
+        let got2 = silent2.received.range(of: Data("PAY!".utf8)) != nil
+        XCTAssertTrue(got1 != got2, "application data must reach at most one door (got1=\(got1), got2=\(got2))")
     }
 }
 
