@@ -83,6 +83,35 @@ public_ip() {
   fail no_ipv4 "no public IPv4 address answered (checkip.amazonaws.com, api.ipify.org, icanhazip.com)"
 }
 
+local_address() { ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -qxF "$1"; }
+
+# Pin the local egress source. When the expected public exit is local, it wins even over a
+# wrong pin inherited from an earlier installer. Otherwise keep a saved pin, even while the
+# local source is missing. Only initial setup can derive a source from the current route.
+decide_source() {
+  local src="" exit bound="" tmp
+  exit=$(cat "$ETC/ip") || return 1
+  [ -n "$exit" ] || return 1
+  if local_address "$exit"; then
+    src=$exit
+    if [ -s "$ETC/src" ] && [ "$(cat "$ETC/src")" = "$src" ]; then return 0; fi
+  elif [ -s "$ETC/src" ]; then
+    return 0
+  else
+    if [ -f "$ETC/hysteria.yaml" ]; then
+      bound=$(sed -n 's/^ *bindIPv4: *\([0-9.]*\) *$/\1/p' "$ETC/hysteria.yaml" | head -1) || bound=""
+    fi
+    if [ -n "$bound" ] && local_address "$bound"; then src=$bound
+    else src=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1) || src=""; fi
+  fi
+  printf '%s' "$src" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+  tmp=$(mktemp "$ETC/.src.XXXXXX") || return 1
+  if ! printf '%s\n' "$src" > "$tmp" || ! mv -f "$tmp" "$ETC/src"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
 # A hard reset during the image's own first updates leaves dpkg «interrupted», sometimes with
 # truncated journal files in /var/lib/dpkg/updates that dpkg cannot parse. Both are repaired
 # the standard way, so a person with a fresh server never has to type dpkg commands.
@@ -96,6 +125,26 @@ repair_dpkg() {
   fi
 }
 
+# Compare the backing device and inode of apt/dpkg's actual lock files with held record locks.
+# Open-file-description locks also conflict with dpkg's POSIX locks. BSD flock does not.
+# The device number comes from %d and is split into major:minor here, as /proc/locks prints it:
+# stat's own %Hd/%Ld exist only from coreutils 9, and Ubuntu 22.04 (8.32) prints «?d» for them.
+dpkg_locked() {
+  local f dev inode lock_id
+  for f in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock; do
+    [ -e "$f" ] || continue
+    read -r dev inode < <(stat -Lc '%d %i' "$f" 2>/dev/null) || continue
+    [[ "$dev" =~ ^[0-9]+$ && "$inode" =~ ^[0-9]+$ ]] || continue
+    printf -v lock_id '%02x:%02x:%s' "$(( ((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfff) ))" \
+      "$(( (dev & 0xff) | ((dev >> 12) & ~0xff) ))" "$inode"
+    awk -v lock_id="$lock_id" '
+      ($2 == "POSIX" || $2 == "OFDLCK") && $6 == lock_id { found = 1; exit }
+      END { exit !found }
+    ' /proc/locks && return 0
+  done
+  return 1
+}
+
 install_packages() {
   # shellcheck source=/dev/null
   . /etc/os-release
@@ -107,10 +156,6 @@ install_packages() {
   [ "$(df -Pm / | awk 'NR==2{print $4}')" -ge 300 ] || fail disk "$(df -Ph / | awk 'NR==2{print $4}') free on /"
   # A fresh VPS often runs unattended-upgrades for the first minutes: wait for dpkg instead of failing.
   local waited=0
-  dpkg_locked() {
-    if command -v fuser >/dev/null; then fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1
-    else pgrep -x apt-get >/dev/null || pgrep -x dpkg >/dev/null || pgrep -f unattended-upgr >/dev/null; fi
-  }
   while dpkg_locked; do
     [ $waited -eq 0 ] && echo "@@step 1 $TOTAL Waiting for the system's own updates to finish"
     [ $waited -ge 600 ] && fail apt_busy "dpkg is locked for 10 minutes by another installer"
@@ -119,7 +164,7 @@ install_packages() {
   repair_dpkg
   local out
   for _ in 1 2; do
-    if out=$(apt-get update -qq 2>&1) && out=$(apt-get install -y -qq curl ca-certificates openssl nftables unzip psmisc iproute2 qrencode 2>&1); then
+    if out=$(apt-get -o DPkg::Lock::Timeout=300 update -qq 2>&1) && out=$(apt-get -o DPkg::Lock::Timeout=300 install -y -qq curl ca-certificates openssl nftables unzip psmisc iproute2 qrencode 2>&1); then
       out=""; break
     fi
     repair_dpkg
@@ -127,7 +172,14 @@ install_packages() {
     sleep 5
   done
   [ -z "$out" ] || fail apt "$(printf '%s' "$out" | grep -E '^(E|W):' | tail -2 | tr '\n' ' ')"
-  curl -fsS --max-time 15 -o /dev/null https://github.com 2>/dev/null || fail no_internet "the server cannot open https://github.com"
+  # Upgrading libraries can make the system restart services (needrestart on Ubuntu), the name
+  # resolver among them, just as apt returns: a fresh server gets a few seconds before «no internet».
+  local tries=0
+  until curl -fsS --max-time 15 -o /dev/null https://github.com 2>/dev/null; do
+    tries=$((tries + 1))
+    [ $tries -lt 5 ] || fail no_internet "the server cannot open https://github.com"
+    sleep 3
+  done
   # UDP 443 must belong to our own ip-browser-hop unit (if already running) or be free.
   local hop_pid udp
   hop_pid=$(unit_pid ip-browser-hop.service)
@@ -234,7 +286,10 @@ PRIVATE='"0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16"
 
 # Stage and validate configs before atomically replacing live files.
 write_configs() {
-  local users="" clients="" d f hy_tmp xr_tmp ca_tmp
+  local users="" clients="" d f hy_tmp xr_tmp ca_tmp src
+  src=$(cat "$ETC/src" 2>/dev/null)
+  [ -n "$src" ] || return 1
+  local_address "$src" || warn exit_address_missing "$src is not on this server now: nothing leaves until it is back"
   for f in "$ETC"/devices/*.hy; do
     [ -e "$f" ] || continue
     d=$(basename "$f" .hy)
@@ -246,7 +301,7 @@ write_configs() {
   xr_tmp=$(mktemp --suffix=.json "$ETC/.xray.XXXXXX")
   ca_tmp=$(mktemp "$ETC/.Caddyfile.XXXXXX")
   cat > "$hy_tmp" <<EOF
-listen: :443
+listen: $src:443
 tls:
   cert: $ETC/hy.crt
   key: $ETC/hy.key
@@ -269,6 +324,7 @@ outbounds:
     type: direct
     direct:
       mode: 4
+      bindIPv4: $src
 acl:
   inline:
 $(printf '%s' "$PRIVATE" | tr -d '"' | tr ',' '\n' | sed 's/^/    - reject(/; s/$/)/')
@@ -284,7 +340,7 @@ EOF
     "settings": {"clients": [$clients], "decryption": "$dec"},
     "streamSettings": {"network": "xhttp", "xhttpSettings": {"path": "$(cat "$ETC/path")", "mode": "auto"}}
   }],
-  "outbounds": [{"tag": "v4", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}},
+  "outbounds": [{"tag": "v4", "protocol": "freedom", "sendThrough": "$src", "settings": {"domainStrategy": "UseIPv4"}},
                 {"tag": "block", "protocol": "blackhole"}],
   "dns": {"servers": ["https+local://1.1.1.1/dns-query"], "queryStrategy": "UseIPv4"},
   "routing": {"domainStrategy": "IPIfNonMatch", "rules": [
@@ -346,11 +402,10 @@ EOF
 
 tx_snapshot() {
   local bk f
-  bk=$(mktemp -d /run/ip-browser-tx.XXXXXX)
-  chmod 700 "$bk"
-  cp -a "$ETC/devices" "$bk/devices"
-  for f in hysteria.yaml xray.json Caddyfile; do
-    [ -f "$ETC/$f" ] && cp -a "$ETC/$f" "$bk/$f"
+  bk=$(mktemp -d /run/ip-browser-tx.XXXXXX) || return 1
+  if ! cp -a "$ETC/devices" "$bk/devices"; then rm -rf "$bk"; return 1; fi
+  for f in hysteria.yaml xray.json Caddyfile hop.nft src; do
+    if [ -f "$ETC/$f" ] && ! cp -a "$ETC/$f" "$bk/$f"; then rm -rf "$bk"; return 1; fi
   done
   echo "$bk"
 }
@@ -358,14 +413,16 @@ tx_snapshot() {
 tx_rollback() { # backup_dir
   local bk=$1 f
   [ -d "$bk" ] || return 0
-  rm -rf "$ETC/devices"
-  cp -a "$bk/devices" "$ETC/devices"
-  for f in hysteria.yaml xray.json Caddyfile; do
-    [ -f "$bk/$f" ] && cp -a "$bk/$f" "$ETC/$f"
+  systemctl stop ip-browser-hop.service ip-browser-xray.service || return 1
+  if [ -f "$ETC/xhttp-ok" ]; then systemctl stop ip-browser-web.service || return 1; fi
+  rm -rf "$ETC/devices" || return 1
+  cp -a "$bk/devices" "$ETC/devices" || return 1
+  for f in hysteria.yaml xray.json Caddyfile hop.nft src; do
+    if [ -f "$bk/$f" ]; then cp -a "$bk/$f" "$ETC/$f" || return 1
+    else rm -f "$ETC/$f" || return 1; fi
   done
-  fix_permissions
-  systemctl restart ip-browser-hop.service ip-browser-xray.service >/dev/null 2>&1 || true
-  if [ -f "$ETC/xhttp-ok" ]; then systemctl restart ip-browser-web.service >/dev/null 2>&1 || true; fi
+  fix_permissions || return 1
+  restart_all_tx || return 1
   rm -rf "$bk"
 }
 
@@ -373,8 +430,9 @@ write_units() {
   cat > /etc/systemd/system/ip-browser-hop.service <<EOF
 [Unit]
 Description=IP Browser HOP (Hysteria 2 + Salamander)
-After=network-online.target
+After=network-online.target ip-browser-hop-ports.service
 Wants=network-online.target
+Requires=ip-browser-hop-ports.service
 [Service]
 User=ipbrowser
 ExecStart=$LIB/hysteria server --disable-update-check -c $ETC/hysteria.yaml
@@ -393,7 +451,8 @@ EOF
   cat > /etc/systemd/system/ip-browser-xray.service <<EOF
 [Unit]
 Description=IP Browser XHTTP core (Xray)
-After=network-online.target
+After=network-online.target ip-browser-hop-ports.service
+Requires=ip-browser-hop-ports.service
 [Service]
 User=ipbrowser
 ExecStart=$LIB/xray run -c $ETC/xray.json
@@ -410,7 +469,8 @@ EOF
   cat > /etc/systemd/system/ip-browser-web.service <<EOF
 [Unit]
 Description=IP Browser website front (Caddy)
-After=network-online.target ip-browser-xray.service
+After=network-online.target ip-browser-xray.service ip-browser-hop-ports.service
+Requires=ip-browser-hop-ports.service
 [Service]
 User=ipbrowser
 Environment=XDG_DATA_HOME=/var/lib/ip-browser XDG_CONFIG_HOME=/var/lib/ip-browser
@@ -431,15 +491,44 @@ EOF
   systemctl daemon-reload
 }
 
-write_firewall() {
-  cat > "$ETC/hop.nft" <<EOF
+# The server's address policy, one nftables table, replaced in one transaction (the file creates
+# the table, deletes it and defines it again: no moment without the rules):
+# - prerouting: UDP 443 and the hop range on any address of the server reach Hysteria, which is
+#   bound to the exit source. Its obfuscated socket cannot choose an answer's source per packet;
+#   bound, it answers from the exit source, and conntrack turns each answer back into the address
+#   and port the client called, whatever the default route says and however many addresses the
+#   server has (a REDIRECT would take the interface's primary address instead);
+# - egress: a new connection the server parts open themselves (their DNS over HTTPS too, which
+#   neither binds) that does not start from the exit source is rewritten to it. This keeps the
+#   pinned source even when it is no longer assigned locally. Any upstream NAT remains external.
+# Checked by nftables before it replaces the live file.
+write_nft() {
+  local tmp uid src
+  uid=$(id -u ipbrowser) || return 1
+  src=$(cat "$ETC/src" 2>/dev/null)
+  [ -n "$src" ] || return 1
+  tmp=$(mktemp "$ETC/.hop.nft.XXXXXX")
+  cat > "$tmp" <<EOF
+table inet ip_browser
+delete table inet ip_browser
 table inet ip_browser {
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
-		udp dport $HOP_RANGE redirect to :443
+		fib daddr type local udp dport { 443, $HOP_RANGE } dnat ip to $src:443
+	}
+	chain egress {
+		type nat hook postrouting priority srcnat; policy accept;
+		meta skuid $uid oifname != "lo" ip saddr != $src counter snat ip to $src
 	}
 }
 EOF
+  if ! nft -c -f "$tmp" >/dev/null 2>&1; then rm -f "$tmp"; return 1; fi
+  mv -f "$tmp" "$ETC/hop.nft"
+  chmod 644 "$ETC/hop.nft"
+}
+
+write_firewall() {
+  write_nft || fail firewall "nftables refused the hop range and exit rules"
   cat > /etc/systemd/system/ip-browser-hop-ports.service <<EOF
 [Unit]
 Description=IP Browser HOP port range
@@ -447,14 +536,15 @@ After=nftables.service network-pre.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'nft delete table inet ip_browser 2>/dev/null; nft -f $ETC/hop.nft'
+ExecStart=/usr/sbin/nft -f $ETC/hop.nft
+ExecReload=/usr/sbin/nft -f $ETC/hop.nft
 ExecStop=/bin/sh -c 'nft delete table inet ip_browser 2>/dev/null || true'
 [Install]
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   systemctl enable --now ip-browser-hop-ports.service >/dev/null 2>&1 || fail firewall "nftables rule for the hop range was refused"
-  systemctl restart ip-browser-hop-ports.service
+  systemctl reload-or-restart ip-browser-hop-ports.service
   fix_permissions
   open_port 443/udp; open_port 20000:29999/udp
   if [ "$WEB_PORTS_BUSY" = 0 ]; then open_port 443/tcp; open_port 80/tcp; fi
@@ -604,10 +694,14 @@ retire_previous() {
       rm -f "$ETC/devices/$d".*; changed=1
     fi
   done
-  if [ -n "$changed" ]; then write_configs || fail core "invalid config"; restart_all; fi
+  if [ -n "$changed" ]; then write_configs || fail core "invalid config"; write_nft || fail firewall "nftables refused the exit rule"; restart_all; fi
 }
 
 restart_all_tx() {
+  # The exit rule first: the server parts start only behind it.
+  if [ -f /etc/systemd/system/ip-browser-hop-ports.service ]; then
+    systemctl reload-or-restart ip-browser-hop-ports.service || return 1
+  fi
   systemctl enable ip-browser-hop.service ip-browser-xray.service >/dev/null 2>&1
   systemctl restart ip-browser-hop.service ip-browser-xray.service || return 1
   if [ -f "$ETC/xhttp-ok" ] || { [ "$VERB" = install ] && [ -z "${WEB_DECIDED:-}" ] && [ "$WEB_PORTS_BUSY" = 0 ]; }; then
@@ -615,7 +709,12 @@ restart_all_tx() {
     systemctl restart ip-browser-web.service || true
   fi
   sleep 2
-  systemctl is-active --quiet ip-browser-hop.service || return 2
+  # Hysteria is bound to the exit source: while the server does not hold it, Hysteria cannot start
+  # and systemd tries again every few seconds. The new configuration stays (a revoked device stays
+  # revoked); the installer has warned that nothing leaves until the address is back.
+  if local_address "$(cat "$ETC/src" 2>/dev/null)"; then
+    systemctl is-active --quiet ip-browser-hop.service || return 2
+  fi
   systemctl is-active --quiet ip-browser-xray.service || return 3
   return 0
 }
@@ -819,7 +918,7 @@ install_key_lines() { # managed|other
 }
 
 install_snapshot() {
-  local f u home unit port rule
+  local f u home unit port rule tables
   install_backup=$(mktemp -d /var/lib/.ip-browser-install.XXXXXX)
   trap 'finish_install "$?"' EXIT
   trap 'exit 129' HUP
@@ -834,7 +933,12 @@ install_snapshot() {
     systemctl is-enabled "$unit" > "$install_backup/$unit.enabled" 2>/dev/null || true
     if systemctl is-active --quiet "$unit"; then touch "$install_backup/$unit.active"; fi
   done
-  nft list table inet ip_browser > "$install_backup/nft" 2>/dev/null || true
+  tables=$(nft list tables) || fail firewall "could not read the previous exit rules"
+  if grep -qxF 'table inet ip_browser' <<< "$tables"; then
+    nft list table inet ip_browser > "$install_backup/nft" || fail firewall "could not save the previous exit rules"
+  else
+    : > "$install_backup/nft"
+  fi
   if getent passwd ipbrowser >/dev/null; then touch "$install_backup/user"; fi
   for u in $(admin_users); do
     home=$(getent passwd "$u" | cut -d: -f6)
@@ -889,11 +993,20 @@ restore_install_firewall() {
   return "$failed"
 }
 
+restore_exit_rules() {
+  local rules
+  rules=$(cat "$1") || return 1
+  printf 'table inet ip_browser\ndelete table inet ip_browser\n%s\n' "$rules" | nft -f -
+}
+
 rollback_install() {
-  local bk=$1 f unit u home failed=0
+  local bk=$1 f unit u home state failed=0
   # Stop the attempted services so they cannot write while their preimage is restored.
   for unit in "${install_units[@]}"; do
-    if systemctl is-active --quiet "$unit"; then systemctl stop "$unit" || failed=1; fi
+    state=$(systemctl show -p ActiveState --value "$unit") || return 1
+    case "$state" in
+      active|activating|reloading|deactivating|refreshing) systemctl stop "$unit" || return 1 ;;
+    esac
     case "$(systemctl is-enabled "$unit" 2>/dev/null || true)" in
       enabled|enabled-runtime) systemctl disable "$unit" || failed=1 ;;
     esac
@@ -926,10 +1039,22 @@ rollback_install() {
       enabled) systemctl enable "$unit" || failed=1 ;;
       enabled-runtime) systemctl enable --runtime "$unit" || failed=1 ;;
     esac
-    if [ -f "$bk/$unit.active" ]; then systemctl start "$unit" || failed=1; fi
   done
-  if nft list table inet ip_browser >/dev/null 2>&1; then nft delete table inet ip_browser || failed=1; fi
-  if [ -s "$bk/nft" ]; then nft -f "$bk/nft" || failed=1; fi
+  [ "$failed" -eq 0 ] || return 1
+
+  # A legacy firewall unit may load rules on start. Start it with the tunnels stopped, then
+  # restore the exact kernel preimage in one transaction before starting any traffic service.
+  if [ -f "$bk/ip-browser-hop-ports.service.active" ]; then
+    systemctl start ip-browser-hop-ports.service || return 1
+  fi
+  restore_exit_rules "$bk/nft" || return 1
+  for unit in "${install_units[@]}"; do
+    if [ "$unit" = ip-browser-hop-ports.service ] || [ ! -f "$bk/$unit.active" ]; then
+      continue
+    fi
+    [ -s "$bk/nft" ] || return 1
+    systemctl start "$unit" || failed=1
+  done
   if [ ! -f "$bk/user" ] && getent passwd ipbrowser >/dev/null; then userdel ipbrowser || failed=1; fi
   return "$failed"
 }
@@ -968,6 +1093,7 @@ case "$VERB" in
     if [ "$IS_FRESH" = 0 ]; then migrate_legacy; fi
     step 2 "Downloading Hysteria $HY_VER, Xray $XRAY_VER, Caddy $CADDY_VER (checksums pinned)"; install_binaries
     step 3 "Creating keys"; ensure_secrets
+    decide_source || fail no_ipv4 "could not save the local source for the exit"
     step 4 "Adding this device"; add_device_files "$DEVICE"
     step 5 "Writing the configuration"; write_configs || fail core "invalid server configuration"; write_units
     step 6 "Opening UDP 443 and the hop range"; write_firewall
@@ -996,11 +1122,16 @@ case "$VERB" in
     ;;
   add-device)
     [ -n "$DEVICE" ] || fail device "--device required"
+    valid_name "$DEVICE" || fail device "$DEVICE"
+    for existing in "$ETC/devices/$DEVICE.hy" "$ETC/devices/$DEVICE.id"; do
+      if [ -e "$existing" ] || [ -L "$existing" ]; then fail device_exists "$DEVICE"; fi
+    done
     migrate_legacy
-    bk=$(tx_snapshot)
+    bk=$(tx_snapshot) || fail core "could not save the previous configuration"
+    if ! decide_source; then rm -rf "$bk"; fail no_ipv4 "could not save the local source for the exit"; fi
     add_device_files "$DEVICE"
-    if ! write_configs || ! restart_all_tx; then
-      tx_rollback "$bk"
+    if ! write_configs || ! write_nft || ! restart_all_tx; then
+      tx_rollback "$bk" || fail core "rollback failed; previous state is in $bk"
       fail core "failed to apply configuration for device $DEVICE; previous configuration restored"
     fi
     rm -rf "$bk"
@@ -1018,10 +1149,11 @@ case "$VERB" in
     # Without any device the tunnel has no user and cannot run: removing the last one is uninstall.
     [ "$count" -gt 1 ] || fail last_device "$DEVICE is the only device; to remove everything run: sudo $MANAGE uninstall"
     migrate_legacy
-    bk=$(tx_snapshot)
+    bk=$(tx_snapshot) || fail core "could not save the previous configuration"
+    if ! decide_source; then rm -rf "$bk"; fail no_ipv4 "could not save the local source for the exit"; fi
     rm -f "$ETC/devices/$DEVICE".*
-    if ! write_configs || ! restart_all_tx; then
-      tx_rollback "$bk"
+    if ! write_configs || ! write_nft || ! restart_all_tx; then
+      tx_rollback "$bk" || fail core "rollback failed; previous state is in $bk"
       fail core "failed to apply configuration after revoking $DEVICE; previous configuration restored"
     fi
     rm -rf "$bk"
