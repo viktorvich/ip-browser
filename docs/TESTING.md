@@ -30,10 +30,16 @@ way is a Mac's Internet Sharing with «Create NAT64 Network».
 | `-labfailover` | a page opens; then the first kind's packets stop (a relay on the Mac carries both kinds and drops UDP on a signal); a new page on the same host and one on a new host must open by themselves |
 | `-labreturn` | profile A → B → A: A's tab shows its page again by itself |
 | `-labnetchange` | a fresh core after a network change starts closed; a page asked meanwhile waits and leaves only after every answering kind was verified |
+| `-labkeytrial` | «Update» with a new key (Documents/lab-next.txt) for the active server (or Documents/lab-key.txt, added first): the saved key stays until the new one reaches a verified exit; a key that does not within 40 s leaves the saved key working, with the «did not connect» dialog |
 | `-labpending` | on a phone without servers, an address typed first opens in the first server added |
 | `-labprofiles` | a cookie and storage set in one profile are invisible in another and back in the first |
 | `-selftest` | the leak test page's result as JSON (exit, WebRTC candidates, clock in every context, location) |
-| `-probekinds`, `-labmanage`, `-labinstall host:port user @file` | each kind's exit; add and revoke a device; the install screen's code path |
+| `-probekinds`, `-labmanage`, `-labinstall host:port user @file [-labrepeat N]` | each kind's exit; add and revoke a device; the install screen's code path (N attempts in one run: a wrong password retried shows the server's ban as `banned`); instead of `@file` with the password, `@key:/path` signs in with that SSH key file and `device` with this device's key |
+| `-labdevicekey` | this device's own SSH public key line (to put into the server's `authorized_keys`) |
+| `-labsub @/path [n]` | the subscription whose link is in the file, fetched through the active profile's proven door: its title, interval, servers and their doors; with n a new profile on its n-th server, switched to and self-tested |
+| `-labassign <server name>` | the active profile's server changed as the picker does: its website store stays, then the self-test |
+| `-labdirect`, `-labseen`, `-labuse <profile>` | «Напрямую» switched to and self-tested; what the seven location services say about the verified exit (majority, votes, zone, Google); a profile switched to by name |
+| `-ui servers\|catalog\|picker\|pickerask\|connection\|install\|import\|settings` | opens that screen 6 s after start, for a screenshot |
 | `-wtprobe <url>`, `-clock`, `-strict`, `-phoneclock`, `-shieldoff` | WebTransport, the clock battery, strict mode, the unprotected baselines |
 
 A key is given to a simulator by writing it to the app's `Documents/import-key.txt` (it is imported and the file deleted at start). Measurements behind `docs/LEAKS.md` were made this way and on an iPhone with iOS 26.3.1.

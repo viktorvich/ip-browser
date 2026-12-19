@@ -12,7 +12,7 @@ final class ProfileCopyTests: XCTestCase {
         }
     }
 
-    func testCopiesSurviveReloadAndUpdatingOrDeletingOneKeepsTheOther() throws {
+    func testCopiesShareTheirServerAndRemovingOneKeepsTheOthers() throws {
         let service = "app.ipbrowser.copy-test." + UUID().uuidString
         let defaults = UserDefaults(suiteName: service)!
         defer { defaults.removePersistentDomain(forName: service) }
@@ -21,16 +21,24 @@ final class ProfileCopyTests: XCTestCase {
         let copy = try store.duplicate(original.id)
         let third = try store.duplicate(original.id)
         XCTAssertNotEqual(copy.name, third.name)
+        XCTAssertEqual(Set([original.serverID, copy.serverID, third.serverID]).count, 1, "copies go out through one server")
         let reloaded = ProfileStore(service: service, defaults: defaults)
-        XCTAssertEqual(Set(reloaded.profiles.map(\.id)), [original.id, copy.id, third.id])
+        XCTAssertEqual(Set(reloaded.profiles.filter { !$0.isDirect }.map(\.id)), [original.id, copy.id, third.id])
+        XCTAssertEqual(reloaded.profiles.filter(\.isDirect).count, 1, "«Напрямую» always exists, once")
         reloaded.activeID = copy.id
         let updated = try reloaded.upsert(ServerProfile(name: "import", links: ["hy2://device2:secret@test.invalid"], exitIPv4: original.exitIPv4, origin: .imported))
-        XCTAssertEqual(updated.id, copy.id, "an imported replacement for the same server updates the active copy only")
-        XCTAssertEqual(reloaded.profiles.first { $0.id == original.id }?.links, original.links)
+        XCTAssertEqual(updated.id, copy.id, "a new key for the same server is matched to the active profile")
+        XCTAssertEqual(updated.name, copy.name, "the person's own name stays")
+        XCTAssertEqual(reloaded.profiles.first { $0.id == original.id }?.links, ["hy2://device2:secret@test.invalid"],
+                       "the access belongs to the server: every profile through it gets it")
         try reloaded.remove(copy.id)
         let afterRemoval = ProfileStore(service: service, defaults: defaults)
-        XCTAssertEqual(Set(afterRemoval.profiles.map(\.id)), [original.id, third.id])
+        XCTAssertEqual(Set(afterRemoval.profiles.filter { !$0.isDirect }.map(\.id)), [original.id, third.id])
+        XCTAssertEqual(afterRemoval.servers.count, 1, "the server stays while a profile uses it")
         for p in afterRemoval.profiles { try afterRemoval.remove(p.id) }
+        XCTAssertTrue(afterRemoval.servers.isEmpty, "the person's own server goes with its last profile")
+        XCTAssertEqual(afterRemoval.profiles.map(\.isDirect), [true], "«Напрямую» is never removed")
+        XCTAssertNil(afterRemoval.active, "with no server the start page welcomes the person")
     }
 
     func testDifferentEndpointsWithSameExitDoNotMergeOrInheritManagement() throws {
@@ -66,11 +74,13 @@ final class ProfileCopyTests: XCTestCase {
         let defaults = UserDefaults(suiteName: service)!
         defer {
             defaults.removePersistentDomain(forName: service)
-            let q: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                kSecAttrAccount as String: "v1", kSecAttrSynchronizable as String: false,
-            ]
-            SecItemDelete(q as CFDictionary)
+            for account in ["v1", "v2"] {
+                let q: [String: Any] = [
+                    kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                    kSecAttrAccount as String: account, kSecAttrSynchronizable as String: false,
+                ]
+                SecItemDelete(q as CFDictionary)
+            }
         }
         defaults.set(true, forKey: "installMarker")
         let badQuery: [String: Any] = [
@@ -95,10 +105,9 @@ final class ProfileCopyTests: XCTestCase {
     func testCopyHasFreshPersistentWebKitAndBrowserStorage() async throws {
         var original = ServerProfile(name: "KZ", links: [], exitIPv4: "203.0.113.1", origin: .installed)
         original.storeID = UUID() // covers migrated profiles whose store is not their profile UUID
-        let copy = original.isolatedCopy(named: "KZ copy")
+        let copy = ServerProfile(name: "KZ copy", links: [], exitIPv4: "203.0.113.1", origin: .imported)
         XCTAssertNotEqual(original.id, copy.id)
         XCTAssertNotEqual(original.dataStoreID, copy.dataStoreID)
-        XCTAssertNil(copy.management)
         let first = WKWebsiteDataStore(forIdentifier: original.dataStoreID)
         let second = WKWebsiteDataStore(forIdentifier: copy.dataStoreID)
         let cookie = HTTPCookie(properties: [.domain: "isolation.example", .path: "/", .name: "login", .value: "original-session"])!

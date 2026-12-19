@@ -7,23 +7,24 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 for script in Server/install.sh Server/test/lifecycle.sh tools/*.sh; do bash -n "$script"; done
 if command -v shellcheck >/dev/null; then shellcheck -x Server/install.sh Server/test/lifecycle.sh tools/*.sh; fi
-# The documentation and app must agree on the installer shipped by this
-# revision. Draft apps may fall back to the last published revision on a 404.
-PUBLIC_SUM=$(cat App/Resources/console-installer.txt)
-[[ "$PUBLIC_SUM" =~ ^[a-f0-9]{64}$ ]]
+# The public console download is pinned to its last published release. The bundled
+# installer can advance privately before a new public tag exists.
 SUM=$(shasum -a 256 Server/install.sh 2>/dev/null || sha256sum Server/install.sh)
 source_sum=${SUM%% *}
+published_pin=$(sed -nE 's|.*installer-[0-9a-f]{12}/Server/install.sh .*echo "([0-9a-f]{64})  ipb.sh".*|\1|p' docs/SERVER.md)
+[[ "$published_pin" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid published installer pin" >&2; exit 1; }
 for doc in README.md README.ru.md docs/SERVER.md; do
-  if ! grep -q "installer-${source_sum:0:12}/Server/install.sh" "$doc" || ! grep -q "$source_sum  ipb.sh" "$doc"; then
-    echo "$doc: the console command must pin this revision's installer ($source_sum)" >&2
+  grep -Fq "$source_sum  install.sh" "$doc" || { echo "$doc: bundled installer checksum mismatch" >&2; exit 1; }
+  if ! grep -q "installer-${published_pin:0:12}/Server/install.sh" "$doc" || ! grep -q "$published_pin  ipb.sh" "$doc"; then
+    echo "$doc: the console command must pin the published installer ($published_pin)" >&2
     exit 1
   fi
 done
 echo "Installer source sha256: $source_sum"
 if [ "${VERIFY_PUBLIC_INSTALLER:-0}" = 1 ]; then
-  installer_url="https://raw.githubusercontent.com/viktorvich/ip-browser/installer-${source_sum:0:12}/Server/install.sh"
+  installer_url="https://raw.githubusercontent.com/viktorvich/ip-browser/installer-${published_pin:0:12}/Server/install.sh"
   published_sum=$(curl -fsSL --max-time 30 "$installer_url" | shasum -a 256)
-  [ "${published_sum%% *}" = "$source_sum" ] || { echo "Published installer content mismatch" >&2; exit 1; }
+  [ "${published_sum%% *}" = "$published_pin" ] || { echo "Published installer content mismatch" >&2; exit 1; }
 fi
 # App Store Connect metadata length checks (name <= 30, subtitle <= 30, keywords <= 100 characters).
 python3 - <<'PY'

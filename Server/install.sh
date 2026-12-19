@@ -5,6 +5,11 @@
 # and keeps a root-owned copy for later management through ONE command, which is all the
 # app's own SSH key may run (a forced command; a sudo user gets a sudoers rule for it alone):
 #   /usr/local/sbin/ip-browser-manage add-device --device <name> | list-devices | revoke-device --device <name> | status | uninstall
+# DNS uses the host's resolver by default (the provider's, as the server's own programs do).
+# install --dns local runs the server's own recursive resolver instead (Unbound on 127.0.0.1 only,
+# asking the root and authoritative servers itself from the exit address); install --dns doh opts
+# into Cloudflare DoH; install --dns system restores the default. Device management and later
+# installs keep the saved choice.
 # A reinstall from the same phone names the device it replaces: --retire-device <its old name>.
 # By hand from a console: curl -fsSL <url>/install.sh | sudo bash -s -- install
 # Debian 11+ / Ubuntu 20.04+, x86_64 or aarch64, systemd. Idempotent: running install
@@ -14,16 +19,26 @@
 #   HOP   = Hysteria 2 (apernet, MIT) + Salamander obfuscation on UDP 443, UDP 20000-29999
 #           hop to it; self-signed certificate, pinned by the client.
 #   XHTTP = VLESS Encryption (ML-KEM-768) over XHTTP (Xray-core, MPL-2.0) behind a real
-#           website on TCP 443 (Caddy, Apache-2.0, Let's Encrypt IP certificate). Optional:
+#           website on TCP 443 (Caddy, Apache-2.0, Let's Encrypt IP certificate); the owner's own
+#           sites with domain names may sit beside it (/etc/ip-browser/sites/*.caddy). Optional:
 #           if the certificate cannot be issued, the server offers HOP only.
 # Both exit through IPv4 only; private, reserved and local destinations and SMTP are refused.
+# Protection, with logins left as the administrator set them: fail2ban keeps an address that failed to log in
+# 5 times in 10 minutes away from SSH alone (10 minutes, twice as long for each repeat, up to a day), and
+# security fixes install themselves (unattended-upgrades, which never restarts the server). What the host
+# already has is kept; uninstall takes away exactly what was added.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
 
 VERB=${1:-install}; [ $# -gt 0 ] && shift
-DEVICE=""; PUBKEY=""; ENDPOINT=""; RETIRE_DEVICES=()
+DEVICE=""; PUBKEY=""; ENDPOINT=""; RETIRE_DEVICES=(); INSTALL_DNS=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --dns)
+      case "$VERB:${2:-}" in
+        install:system|install:local|install:doh) INSTALL_DNS=$2; shift 2 ;;
+        *) echo '@@error resolver install --dns requires system, local or doh' >&2; exit 2 ;;
+      esac ;;
     --device) DEVICE=${2:-}; shift 2 ;;
     --pubkey) PUBKEY=${2:-}; shift 2 ;;
     --endpoint) ENDPOINT=${2:-}; shift 2 ;;
@@ -38,18 +53,37 @@ MANAGE=/usr/local/sbin/ip-browser-manage; SUDOERS=/etc/sudoers.d/ip-browser
 LOCK=/run/ip-browser-manage.lock
 HY_VER=v2.14.0; XRAY_VER=v26.11.9; CADDY_VER=2.11.9
 HOP_RANGE=20000-29999
-TOTAL=9
+# The server's own resolver (DNS mode «local»): the distribution's Unbound run as its own unit.
+# Its paths are the ones the package's AppArmor profile lets /usr/sbin/unbound read and write.
+DNS_PORT=5335; DNS_UNIT="ip-browser-dns.service"
+DNS_CONF=/etc/unbound/ip-browser.conf; DNS_DIR=/var/lib/unbound/ip-browser
+DNS_ADDED=$ETC/added.resolver
+# The server's protection (protect_server): fail2ban's SSH jail and the system's own security updates,
+# each written down in its own record as the resolver is.
+GUARD_JAIL=/etc/fail2ban/jail.d/ip-browser.local; GUARD_ADDED=$ETC/added.guard
+UPDATES_CONF=/etc/apt/apt.conf.d/21ip-browser-security-updates; UPDATES_ADDED=$ETC/added.updates
+TOTAL=10
 WEB_PORTS_BUSY=0
 IS_FRESH=0
 step()   { echo "@@step $1 $TOTAL $2"; [ -t 1 ] || true; }
 # fail <code> <detail>: the app shows its own words for <code>; a person at a console reads the detail.
-fail()   { local code=$1; shift; echo "@@error $code $*"; echo "ERROR [$code]: $*" >&2; exit 1; }
+# A private apt configuration for a release whose mirrors no longer serve it (release_archive).
+APT_ARCHIVE=""
+fail()   { local code=$1; shift; echo "@@error $code $*"; echo "ERROR [$code]: $*" >&2; [ -z "$APT_ARCHIVE" ] || rm -rf -- "$APT_ARCHIVE"; exit 1; }
 warn()   { echo "@@warn $*"; }
 result() { echo "@@result $1"; }
 rand()   { head -c 64 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-"$1"; }
 jstr()   { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
 valid_name() { printf '%s' "$1" | grep -Eq '^[a-z0-9][a-z0-9-]{0,31}$'; }
 unit_pid() { systemctl show -p MainPID --value "$1" 2>/dev/null | grep -E '^[1-9][0-9]*$' || true; }
+# The saved resolver mode. No file is the default, the host's resolver (system): servers installed
+# before DNS modes existed and servers never given a choice.
+saved_dns_mode() { local m=system; if [ -f "$ETC/dns-mode" ]; then read -r m < "$ETC/dns-mode" || return 1; fi; echo "$m"; }
+# The mode an install sets: the one asked for, else the saved choice, else the default (system).
+install_dns_mode() {
+  if [ -n "$INSTALL_DNS" ]; then echo "$INSTALL_DNS"
+  else saved_dns_mode; fi
+}
 
 [ "$(id -u)" = 0 ] || fail not_root "run as root or through sudo"
 
@@ -67,11 +101,18 @@ arch() {
   esac
 }
 
-fetch() { # url sha256 destination
-  local tmp; tmp=$(mktemp)
-  curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp" "$1" || { rm -f "$tmp"; fail download "$1"; }
-  echo "$2  $tmp" | sha256sum -c --quiet - || { rm -f "$tmp"; fail checksum "$1"; }
-  mv "$tmp" "$3"
+fetch() { # component url sha256 destination
+  local component=$1 url=$2 hash=$3 dest=$4 tmp rc
+  step 2 "Downloading $component"
+  tmp=$(mktemp)
+  if curl -fsSL --retry 2 --retry-max-time 60 --connect-timeout 15 --max-time 120 -o "$tmp" "$url"; then
+    echo "$hash  $tmp" | sha256sum -c --quiet - || { rm -f "$tmp"; fail checksum "$component · $url"; }
+    mv "$tmp" "$dest"
+  else
+    rc=$?
+    rm -f "$tmp"
+    fail download "$component · curl $rc · $url"
+  fi
 }
 
 public_ip() {
@@ -81,6 +122,35 @@ public_ip() {
     if printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then echo "$ip"; return 0; fi
   done
   fail no_ipv4 "no public IPv4 address answered (checkip.amazonaws.com, api.ipify.org, icanhazip.com)"
+}
+
+local_address() { ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -qxF "$1"; }
+
+# Pin the local egress source. When the expected public exit is local, it wins even over a
+# wrong pin inherited from an earlier installer. Otherwise keep a saved pin, even while the
+# local source is missing. Only initial setup can derive a source from the current route.
+decide_source() {
+  local src="" exit bound="" tmp
+  exit=$(cat "$ETC/ip") || return 1
+  [ -n "$exit" ] || return 1
+  if local_address "$exit"; then
+    src=$exit
+    if [ -s "$ETC/src" ] && [ "$(cat "$ETC/src")" = "$src" ]; then return 0; fi
+  elif [ -s "$ETC/src" ]; then
+    return 0
+  else
+    if [ -f "$ETC/hysteria.yaml" ]; then
+      bound=$(sed -n 's/^ *bindIPv4: *\([0-9.]*\) *$/\1/p' "$ETC/hysteria.yaml" | head -1) || bound=""
+    fi
+    if [ -n "$bound" ] && local_address "$bound"; then src=$bound
+    else src=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1) || src=""; fi
+  fi
+  printf '%s' "$src" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+  tmp=$(mktemp "$ETC/.src.XXXXXX") || return 1
+  if ! printf '%s\n' "$src" > "$tmp" || ! mv -f "$tmp" "$ETC/src"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # A hard reset during the image's own first updates leaves dpkg «interrupted», sometimes with
@@ -96,6 +166,87 @@ repair_dpkg() {
   fi
 }
 
+# Compare the backing device and inode of apt/dpkg's actual lock files with held record locks.
+# Open-file-description locks also conflict with dpkg's POSIX locks. BSD flock does not.
+# The device number comes from %d and is split into major:minor here, as /proc/locks prints it:
+# stat's own %Hd/%Ld exist only from coreutils 9, and Ubuntu 22.04 (8.32) prints «?d» for them.
+dpkg_locked() {
+  local f dev inode lock_id
+  for f in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock; do
+    [ -e "$f" ] || continue
+    read -r dev inode < <(stat -Lc '%d %i' "$f" 2>/dev/null) || continue
+    [[ "$dev" =~ ^[0-9]+$ && "$inode" =~ ^[0-9]+$ ]] || continue
+    printf -v lock_id '%02x:%02x:%s' "$(( ((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfff) ))" \
+      "$(( (dev & 0xff) | ((dev >> 12) & ~0xff) ))" "$inode"
+    awk -v lock_id="$lock_id" '
+      ($2 == "POSIX" || $2 == "OFDLCK") && $6 == lock_id { found = 1; exit }
+      END { exit !found }
+    ' /proc/locks && return 0
+  done
+  return 1
+}
+
+apt_get() {
+  if [ -n "$APT_ARCHIVE" ]; then
+    apt-get -o Dir::Etc::SourceList="$APT_ARCHIVE/sources.list" -o Dir::Etc::SourceParts="$APT_ARCHIVE/parts" \
+      -o Dir::State::Lists="$APT_ARCHIVE/lists" -o Acquire::Check-Valid-Until=false \
+      -o DPkg::Lock::Timeout=300 "$@"
+  else
+    apt-get -o DPkg::Lock::Timeout=300 "$@"
+  fi
+}
+
+# A release whose support has ended keeps its packages, the last security fixes included, in its
+# distribution's archive (archive.debian.org, old-releases.ubuntu.com), while the hoster's sources
+# still point at mirrors that answer 404: Debian 11 after its LTS ended on 31.08.2026 lists
+# bullseye-security updates that security.debian.org no longer has. apt then reads a source list
+# of the archive and keeps its lists in /run for this run only: the host's own sources and lists
+# stay as they are, and nobody has to pick or upgrade the server's system.
+release_archive() {
+  local codename=${VERSION_CODENAME:-} dir
+  [[ "$codename" =~ ^[a-z]+$ ]] || return 1
+  case "${ID:-}" in debian|ubuntu) ;; *) return 1 ;; esac
+  dir=$(mktemp -d /run/ip-browser-apt.XXXXXX) || return 1
+  chmod 755 "$dir"
+  mkdir -p "$dir/parts" "$dir/lists/partial"
+  if [ "$ID" = debian ]; then
+    printf '%s\n' "deb http://archive.debian.org/debian $codename main" \
+      "deb http://archive.debian.org/debian $codename-updates main" \
+      "deb http://archive.debian.org/debian-security $codename-security main"
+  else
+    printf '%s\n' "deb http://old-releases.ubuntu.com/ubuntu $codename main universe" \
+      "deb http://old-releases.ubuntu.com/ubuntu $codename-updates main universe" \
+      "deb http://old-releases.ubuntu.com/ubuntu $codename-security main universe"
+  fi > "$dir/sources.list"
+  APT_ARCHIVE=$dir
+}
+
+# Every package this installer needs comes through here: lists first, then the packages; a second
+# attempt after repairing dpkg, and when the host's mirrors no longer serve the release that attempt reads the
+# release's archive (release_archive). It runs in this shell, never in $( ), so the warning reaches
+# the app and the archive found here serves every later install; on failure APT_ERR holds apt's last
+# E:/W: lines.
+APT_ERR=""
+# What apt says (LC_ALL=C) when a mirror no longer serves the release: 404 for a package, and with
+# -qq, which hides the «Err: 404» line, only that the repository has no Release file any more.
+APT_GONE='[[:space:]]404[[:space:]]|(does not have|no longer has) a Release file'
+apt_install() {
+  local out="" attempt
+  for attempt in 1 2; do
+    if [ "$attempt" = 2 ]; then
+      if [ -z "$APT_ARCHIVE" ] && printf '%s' "$out" | grep -Eq "$APT_GONE" && release_archive; then
+        warn "release_archive ${PRETTY_NAME:-$VERSION_CODENAME}: its mirrors no longer serve it, packages come from the distribution's archive"
+      fi
+      repair_dpkg
+      apt_get -f install -y -qq >/dev/null 2>&1 || true
+      sleep 5
+    fi
+    if out=$(apt_get update -qq 2>&1) && out=$(apt_get install -y -qq "$@" 2>&1); then APT_ERR=""; return 0; fi
+  done
+  APT_ERR=$(printf '%s' "$out" | grep -E '^(E|W):' | tail -2 | tr '\n' ' ')
+  return 1
+}
+
 install_packages() {
   # shellcheck source=/dev/null
   . /etc/os-release
@@ -107,27 +258,21 @@ install_packages() {
   [ "$(df -Pm / | awk 'NR==2{print $4}')" -ge 300 ] || fail disk "$(df -Ph / | awk 'NR==2{print $4}') free on /"
   # A fresh VPS often runs unattended-upgrades for the first minutes: wait for dpkg instead of failing.
   local waited=0
-  dpkg_locked() {
-    if command -v fuser >/dev/null; then fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1
-    else pgrep -x apt-get >/dev/null || pgrep -x dpkg >/dev/null || pgrep -f unattended-upgr >/dev/null; fi
-  }
   while dpkg_locked; do
     [ $waited -eq 0 ] && echo "@@step 1 $TOTAL Waiting for the system's own updates to finish"
     [ $waited -ge 600 ] && fail apt_busy "dpkg is locked for 10 minutes by another installer"
     sleep 5; waited=$((waited + 5))
   done
   repair_dpkg
-  local out
-  for _ in 1 2; do
-    if out=$(apt-get update -qq 2>&1) && out=$(apt-get install -y -qq curl ca-certificates openssl nftables unzip psmisc iproute2 qrencode 2>&1); then
-      out=""; break
-    fi
-    repair_dpkg
-    apt-get -f install -y -qq >/dev/null 2>&1 || true
-    sleep 5
+  apt_install curl ca-certificates openssl nftables unzip psmisc iproute2 qrencode || fail apt "$APT_ERR"
+  # Upgrading libraries can make the system restart services (needrestart on Ubuntu), the name
+  # resolver among them, just as apt returns: a fresh server gets a few seconds before «no internet».
+  local tries=0
+  until curl -fsS --max-time 15 -o /dev/null https://github.com 2>/dev/null; do
+    tries=$((tries + 1))
+    [ $tries -lt 5 ] || fail no_internet "the server cannot open https://github.com"
+    sleep 3
   done
-  [ -z "$out" ] || fail apt "$(printf '%s' "$out" | grep -E '^(E|W):' | tail -2 | tr '\n' ' ')"
-  curl -fsS --max-time 15 -o /dev/null https://github.com 2>/dev/null || fail no_internet "the server cannot open https://github.com"
   # UDP 443 must belong to our own ip-browser-hop unit (if already running) or be free.
   local hop_pid udp
   hop_pid=$(unit_pid ip-browser-hop.service)
@@ -146,10 +291,20 @@ install_packages() {
     tcp=$(ss -Htlnp '( sport = :443 or sport = :80 )' 2>/dev/null | head -1 || true)
   fi
   if [ -n "$tcp" ]; then
-    warn web_ports_busy "TCP 80/443 used by: $(printf '%s' "$tcp" | grep -o 'users:(("[^"]*' | cut -d'"' -f2) - XHTTP is skipped"
+    local port process
+    port=$(awk '{sub(/.*:/, "", $4); print $4}' <<< "$tcp")
+    process=$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<< "$tcp")
+    warn web_ports_busy "TCP ${port:-80/443}${process:+ · $process}"
     WEB_PORTS_BUSY=1
   else
     WEB_PORTS_BUSY=0
+  fi
+  # The local resolver's port on 127.0.0.1 must belong to our own ip-browser-dns unit or be free.
+  if [ "$(install_dns_mode 2>/dev/null)" = local ]; then
+    local dns_pid dns
+    dns_pid=$(unit_pid "$DNS_UNIT")
+    dns=$(ss -Htulnp "sport = :$DNS_PORT" 2>/dev/null | grep -v "pid=${dns_pid:-none}," | head -1 || true)
+    [ -z "$dns" ] || fail resolver_port_busy "port $DNS_PORT for the local resolver is used by: $(printf '%s' "$dns" | grep -o 'users:(("[^"]*' | cut -d'"' -f2)"
   fi
 }
 
@@ -166,11 +321,13 @@ install_binaries() {
     CA_SHA=5e377cff994fc9362a6fcf695c53f226cfca3a3ef85bd3a3687cf252d6310165
   fi
   if [ "$(cat "$LIB/versions" 2>/dev/null)" != "$HY_VER $XRAY_VER $CADDY_VER" ]; then
-    fetch "https://github.com/apernet/hysteria/releases/download/app/$HY_VER/hysteria-linux-$a" "$HY_SHA" "$LIB/hysteria"
-    fetch "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VER/$XR_ZIP" "$XR_SHA" "$LIB/xray.zip"
-    unzip -o -q "$LIB/xray.zip" xray -d "$LIB" && rm -f "$LIB/xray.zip"
-    fetch "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VER/caddy_${CADDY_VER}_linux_$a.tar.gz" "$CA_SHA" "$LIB/caddy.tgz"
-    tar -xzf "$LIB/caddy.tgz" -C "$LIB" caddy && rm -f "$LIB/caddy.tgz"
+    fetch Hysteria "https://github.com/apernet/hysteria/releases/download/app/$HY_VER/hysteria-linux-$a" "$HY_SHA" "$LIB/hysteria"
+    fetch Xray "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VER/$XR_ZIP" "$XR_SHA" "$LIB/xray.zip"
+    unzip -o -q "$LIB/xray.zip" xray -d "$LIB" || fail extract Xray
+    rm -f "$LIB/xray.zip"
+    fetch Caddy "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VER/caddy_${CADDY_VER}_linux_$a.tar.gz" "$CA_SHA" "$LIB/caddy.tgz"
+    tar -xzf "$LIB/caddy.tgz" -C "$LIB" caddy || fail extract Caddy
+    rm -f "$LIB/caddy.tgz"
     chmod 755 "$LIB/hysteria" "$LIB/xray" "$LIB/caddy"
     echo "$HY_VER $XRAY_VER $CADDY_VER" > "$LIB/versions"
   fi
@@ -215,9 +372,13 @@ fix_permissions() {
     [ -e "$ETC/$f" ] && { chown root:ipbrowser "$ETC/$f"; chmod 640 "$ETC/$f"; }
   done
   [ -e "$ETC/hop.nft" ] && chmod 644 "$ETC/hop.nft"
+  mkdir -p "$ETC/sites"; chown -R root:ipbrowser "$ETC/sites"; chmod 750 "$ETC/sites"
+  find "$ETC/sites" -type f -exec chmod 640 {} +
   chown root:root /var/lib/ip-browser "$SITE"; chmod 755 /var/lib/ip-browser "$SITE"
   find "$SITE" -type f -exec chown root:root {} + -exec chmod 644 {} +
   chown -R ipbrowser:ipbrowser /var/lib/ip-browser/caddy; chmod 700 /var/lib/ip-browser/caddy
+  if [ -d "$DNS_DIR" ]; then chown -R ipbrowser:ipbrowser "$DNS_DIR"; chmod 750 "$DNS_DIR"; fi
+  if [ -f "$DNS_CONF" ]; then chown root:root "$DNS_CONF"; chmod 644 "$DNS_CONF"; fi
 }
 
 pin() { openssl x509 -in "$ETC/hy.crt" -outform der | sha256sum | cut -c1-64; }
@@ -234,7 +395,27 @@ PRIVATE='"0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16"
 
 # Stage and validate configs before atomically replacing live files.
 write_configs() {
-  local users="" clients="" d f hy_tmp xr_tmp ca_tmp
+  local users="" clients="" d f hy_tmp xr_tmp ca_tmp src
+  local dns_mode xray_dns='{"servers": ["localhost"], "queryStrategy": "UseIPv4"}' xray_dns_out="" xray_dns_rule=""
+  # With UseIPv4 an unanswered lookup makes Xray dial the name itself, through the host's resolver:
+  # in the modes that name their own resolver it is ForceIPv4, so a failed lookup fails the connection.
+  local xray_strategy=UseIPv4
+  dns_mode=$(saved_dns_mode) || return 1
+  case "$dns_mode" in
+    system) ;;
+    # Xray sends its own DNS queries through its routing, where 127.0.0.0/8 is refused to clients:
+    # the queries carry their own tag and reach the local resolver by their own outbound.
+    local) xray_strategy=ForceIPv4
+           xray_dns="{\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $DNS_PORT, \"timeoutMs\": 10000}], \"queryStrategy\": \"UseIPv4\", \"tag\": \"resolver-query\"}"
+           xray_dns_out=$'\n                {"tag": "resolver", "protocol": "freedom"},'
+           xray_dns_rule=$'\n    {"type": "field", "inboundTag": ["resolver-query"], "outboundTag": "resolver"},' ;;
+    doh) xray_strategy=ForceIPv4
+         xray_dns='{"servers": ["https+local://1.1.1.1/dns-query"], "queryStrategy": "UseIPv4"}' ;;
+    *) warn resolver "invalid mode in $ETC/dns-mode"; return 1 ;;
+  esac
+  src=$(cat "$ETC/src" 2>/dev/null)
+  [ -n "$src" ] || return 1
+  local_address "$src" || warn exit_address_missing "$src is not on this server now: nothing leaves until it is back"
   for f in "$ETC"/devices/*.hy; do
     [ -e "$f" ] || continue
     d=$(basename "$f" .hy)
@@ -246,7 +427,7 @@ write_configs() {
   xr_tmp=$(mktemp --suffix=.json "$ETC/.xray.XXXXXX")
   ca_tmp=$(mktemp "$ETC/.Caddyfile.XXXXXX")
   cat > "$hy_tmp" <<EOF
-listen: :443
+listen: $src:443
 tls:
   cert: $ETC/hy.crt
   key: $ETC/hy.key
@@ -258,17 +439,32 @@ obfs:
   type: salamander
   salamander:
     password: $(cat "$ETC/obfs")
+EOF
+  if [ "$dns_mode" = doh ]; then
+    cat >> "$hy_tmp" <<'EOF'
 resolver:
   type: https
   https:
     addr: 1.1.1.1:443
     sni: cloudflare-dns.com
     timeout: 6s
+EOF
+  elif [ "$dns_mode" = local ]; then
+    cat >> "$hy_tmp" <<EOF
+resolver:
+  type: udp
+  udp:
+    addr: 127.0.0.1:$DNS_PORT
+    timeout: 10s
+EOF
+  fi
+  cat >> "$hy_tmp" <<EOF
 outbounds:
   - name: v4
     type: direct
     direct:
       mode: 4
+      bindIPv4: $src
 acl:
   inline:
 $(printf '%s' "$PRIVATE" | tr -d '"' | tr ',' '\n' | sed 's/^/    - reject(/; s/$/)/')
@@ -284,10 +480,10 @@ EOF
     "settings": {"clients": [$clients], "decryption": "$dec"},
     "streamSettings": {"network": "xhttp", "xhttpSettings": {"path": "$(cat "$ETC/path")", "mode": "auto"}}
   }],
-  "outbounds": [{"tag": "v4", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}},
+  "outbounds": [{"tag": "v4", "protocol": "freedom", "sendThrough": "$src", "settings": {"domainStrategy": "$xray_strategy"}},$xray_dns_out
                 {"tag": "block", "protocol": "blackhole"}],
-  "dns": {"servers": ["https+local://1.1.1.1/dns-query"], "queryStrategy": "UseIPv4"},
-  "routing": {"domainStrategy": "IPIfNonMatch", "rules": [
+  "dns": $xray_dns,
+  "routing": {"domainStrategy": "IPIfNonMatch", "rules": [$xray_dns_rule
     {"type": "field", "ip": [$PRIVATE], "outboundTag": "block"},
     {"type": "field", "port": "25", "outboundTag": "block"}]}
 }
@@ -327,8 +523,13 @@ $sites {
 $plain {
 	redir https://{host}{uri} 308
 }
+import $ETC/sites/*.caddy
 EOF
   if [ -x "$LIB/xray" ] && ! "$LIB/xray" run -test -c "$xr_tmp" >/dev/null 2>&1; then
+    rm -f "$hy_tmp" "$xr_tmp" "$ca_tmp"
+    return 1
+  fi
+  if [ "$dns_mode" = local ] && ! write_resolver_conf "$src"; then
     rm -f "$hy_tmp" "$xr_tmp" "$ca_tmp"
     return 1
   fi
@@ -344,37 +545,366 @@ EOF
   fix_permissions
 }
 
+# DNS mode «local»: the server's own recursive resolver. Unbound listens on 127.0.0.1 only and asks
+# the root and authoritative servers itself, from the exit address, over IPv4, validating DNSSEC.
+# It forwards nothing and sends no client subnet, so a website's name servers and any DNS test see
+# the exit address and its country, and no third party (a public resolver, the provider's resolver)
+# sees the stream of names. The configuration is replaced only when it differs.
+write_resolver_conf() { # exit source
+  local src=$1 tmp hints=""
+  if ! command -v unbound-checkconf >/dev/null || [ ! -d /etc/unbound ] || [ ! -d "$DNS_DIR" ]; then
+    warn resolver "the local resolver (Unbound) is not installed: run install --dns local"
+    return 1
+  fi
+  if [ -s /usr/share/dns/root.hints ]; then hints='  root-hints: "/usr/share/dns/root.hints"'; fi
+  tmp=$(mktemp /etc/unbound/.ip-browser.conf.XXXXXX) || return 1
+  cat > "$tmp" <<EOF
+# IP Browser: the server's own recursive resolver (DNS mode «local»), written by install.sh.
+server:
+  verbosity: 0
+  use-syslog: no
+  logfile: ""
+  username: ""
+  chroot: ""
+  pidfile: ""
+  directory: "$DNS_DIR"
+  interface: 127.0.0.1@$DNS_PORT
+  access-control: 0.0.0.0/0 refuse
+  access-control: 127.0.0.0/8 allow
+  do-ip4: yes
+  do-ip6: no
+  do-udp: yes
+  do-tcp: yes
+  outgoing-interface: $src
+  num-threads: 1
+  msg-cache-size: 16m
+  rrset-cache-size: 32m
+  edns-buffer-size: 1232
+  module-config: "validator iterator"
+  auto-trust-anchor-file: "$DNS_DIR/root.key"
+$hints
+  qname-minimisation: yes
+  # Answer the local cores however long a recursion takes. Unbound 1.19+ drops a client's reply after 1.9 s and
+  # counts on the client asking again; Hysteria and Xray do not, and from a far server (Tashkent) a first lookup
+  # with QNAME minimisation takes 2-4 s. Only the cores on 127.0.0.1 can ask, so the flood guard is not needed.
+  discard-timeout: 0
+  hide-identity: yes
+  hide-version: yes
+  hide-trustanchor: yes
+  harden-glue: yes
+  harden-dnssec-stripped: yes
+  harden-below-nxdomain: yes
+  aggressive-nsec: yes
+  prefetch: yes
+  minimal-responses: yes
+remote-control:
+  control-enable: no
+EOF
+  # an Unbound older than the option does not drop slow replies: it runs without it
+  if ! unbound-checkconf "$tmp" >/dev/null 2>&1; then sed -i '/^  discard-timeout: /d' "$tmp"; fi
+  if ! unbound-checkconf "$tmp" >/dev/null 2>&1; then
+    warn resolver "Unbound refused the resolver configuration"
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod 644 "$tmp"
+  if cmp -s "$tmp" "$DNS_CONF"; then rm -f "$tmp"
+  else mv -f "$tmp" "$DNS_CONF"; RESOLVER_CHANGED=1; fi
+}
+
+dpkg_has() { [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" = "install ok installed" ]; }
+installed_pkgs() { dpkg-query -W -f='${Status} ${Package}\n' 2>/dev/null | awk '$1 == "install" && $3 == "installed" {print $4}' | sort; }
+
+# Unbound for DNS mode «local», from the distribution. What this installer adds is written down -
+# the packages, the distribution's own units it keeps masked, the unbound account - in $DNS_ADDED
+# and in this attempt's own record, so that uninstall, a return to another mode and a failed
+# attempt take away exactly that and nothing an administrator had before.
+ensure_resolver() { # attempt record
+  local rec=$1 before out u had_user=0 had_group=0
+  if ! dpkg_has unbound || ! dpkg_has dns-root-data; then
+    before=$(installed_pkgs)
+    if getent passwd unbound >/dev/null; then had_user=1; fi
+    if getent group unbound >/dev/null; then had_group=1; fi
+    if ! dpkg_has unbound; then
+      # The package's own service would start a second resolver on port 53 and offer it to the
+      # host's resolv.conf: the host keeps its resolver, ours is a separate unit.
+      for u in unbound.service unbound-resolvconf.service; do
+        if [ ! -e "/etc/systemd/system/$u" ] && [ ! -L "/etc/systemd/system/$u" ]; then
+          systemctl mask "$u" >/dev/null 2>&1 && record_resolver "$rec" "mask $u"
+        fi
+      done
+    fi
+    # a new package: no reason for needrestart to restart the host's other services now
+    out=""
+    NEEDRESTART_SUSPEND=1 apt_install --no-install-recommends unbound dns-root-data || out="failed: $APT_ERR"
+    while read -r u; do
+      if [ -n "$u" ]; then record_resolver "$rec" "pkg $u"; fi
+    done < <(comm -13 <(printf '%s\n' "$before") <(installed_pkgs))
+    if [ "$had_user" = 0 ] && getent passwd unbound >/dev/null; then record_resolver "$rec" "user unbound"; fi
+    if [ "$had_group" = 0 ] && getent group unbound >/dev/null; then record_resolver "$rec" "group unbound"; fi
+    case "$out" in failed:*) fail apt "${out#failed: }" ;; esac
+  fi
+  [ -s /usr/share/dns/root.key ] || fail resolver "no DNSSEC root key in /usr/share/dns (dns-root-data)"
+  mkdir -p "$DNS_DIR"
+  chown ipbrowser:ipbrowser "$DNS_DIR"; chmod 750 "$DNS_DIR"
+  # The starting trust anchor; Unbound keeps it current itself (RFC 5011).
+  if [ ! -s "$DNS_DIR/root.key" ]; then
+    install -o ipbrowser -g ipbrowser -m 0644 /usr/share/dns/root.key "$DNS_DIR/root.key"
+  fi
+}
+record_resolver() { record "$DNS_ADDED" "$2"; record "$1" "$2"; }
+
+# Take away what a record says this installer added: its files, the units it turned on, its packages
+# (each only while nothing else needs it), the masks on the distribution's units, the unbound account.
+undo_added() { # record
+  local f=$1 p pkgs changed=1 failed=0 u
+  [ -s "$f" ] || return 0
+  while read -r p; do
+    if [ -n "$p" ]; then rm -f -- "$p" || failed=1; fi
+  done < <(sed -n 's/^file //p' "$f")
+  while read -r u; do
+    if [ -n "$u" ]; then systemctl disable --now "$u" >/dev/null 2>&1 || failed=1; fi
+  done < <(sed -n 's/^enable //p' "$f")
+  pkgs=$(sed -n 's/^pkg //p' "$f")
+  # Unbound goes first (nothing needs it), then what it brought, each when apt would purge it alone.
+  while [ "$changed" = 1 ]; do
+    changed=0
+    for p in $pkgs; do
+      dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -qv 'not-installed' || continue
+      if [ "$(apt-get -s purge "$p" 2>/dev/null | grep -c '^Purg ')" = 1 ] \
+        && NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=300 purge -y -qq "$p" >/dev/null 2>&1; then changed=1; fi
+    done
+  done
+  # a configuration directory made before its package came, once empty
+  while read -r p; do
+    if [ -n "$p" ] && [ -d "$p" ]; then find "$p" -depth -type d -empty -delete 2>/dev/null || true; fi
+  done < <(sed -n 's/^dir //p' "$f")
+  while read -r u; do
+    if [ "$(readlink "/etc/systemd/system/$u" 2>/dev/null)" = /dev/null ]; then systemctl unmask "$u" >/dev/null 2>&1 || failed=1; fi
+  done < <(sed -n 's/^mask //p' "$f")
+  if grep -qx 'user unbound' "$f" && getent passwd unbound >/dev/null; then userdel unbound >/dev/null 2>&1 || failed=1; fi
+  if grep -qx 'group unbound' "$f" && getent group unbound >/dev/null; then groupdel unbound >/dev/null 2>&1 || failed=1; fi
+  systemctl daemon-reload || failed=1
+  # an administrator's own fail2ban goes on without our jail
+  if grep -qxF "file $GUARD_JAIL" "$f" && systemctl is-active --quiet fail2ban.service 2>/dev/null; then
+    systemctl reload-or-restart fail2ban.service >/dev/null 2>&1 || failed=1
+  fi
+  return "$failed"
+}
+
+# Leaving DNS mode «local» (for another mode): the unit, its files, what was added for it.
+remove_resolver() {
+  systemctl disable --now "$DNS_UNIT" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$DNS_UNIT" "$DNS_CONF"
+  rm -rf "$DNS_DIR"
+  systemctl daemon-reload
+  if undo_added "$DNS_ADDED"; then rm -f "$DNS_ADDED"
+  else warn resolver_cleanup "some of what was added for the local resolver stays: $(tr '\n' ' ' < "$DNS_ADDED")"; fi
+}
+
+# The resolver listens on its port from its own unit's process.
+resolver_ready() {
+  local pid
+  for _ in $(seq 1 20); do
+    pid=$(unit_pid "$DNS_UNIT")
+    if [ -n "$pid" ] && ss -Hulnp "sport = :$DNS_PORT" 2>/dev/null | grep -q "pid=${pid},"; then return 0; fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# The server's protection (the owner, 17.12.2026: «выключить вход по root и pass мы не имеем права, но вот
+# поставить защиту и блок от перебора и бан»). How one logs in to the server is never changed. Two parts, each
+# kept as it is when the host already has it, and each written down as the resolver is:
+# - SSH against password guessing: fail2ban's sshd jail. An address that fails to log in 5 times within
+#   10 minutes may not reach SSH for 10 minutes - SSH alone, its tunnels go on; each new ban within a day
+#   lasts twice as long, up to a day.
+# - security fixes install themselves (unattended-upgrades from the distribution's security archive, with
+#   its own default of never restarting the server).
+# Neither may cost the person the tunnel: a part that fails takes back what it added, and the install goes
+# on with a warning.
+
+# What already guards SSH here and is not ours: fail2ban with a live sshd jail, sshguard, CrowdSec with
+# its firewall bouncer.
+ssh_guard_present() {
+  if [ ! -f "$GUARD_JAIL" ] && systemctl is-active --quiet fail2ban.service 2>/dev/null \
+    && fail2ban-client status sshd >/dev/null 2>&1; then echo fail2ban; return 0; fi
+  if systemctl is-active --quiet sshguard.service 2>/dev/null; then echo sshguard; return 0; fi
+  if systemctl is-active --quiet crowdsec.service 2>/dev/null \
+    && systemctl is-active --quiet crowdsec-firewall-bouncer.service 2>/dev/null; then echo crowdsec; return 0; fi
+  return 1
+}
+
+# The ports sshd listens on: a hoster may have moved SSH off 22.
+ssh_ports() {
+  local p
+  p=$(/usr/sbin/sshd -T 2>/dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ {print $2}' | sort -un | paste -sd, -) || p=""
+  echo "${p:-22}"
+}
+
+# The jail reads the journal: Debian 12 and later keep no /var/log/auth.log. OpenSSH 9.8 and later log the
+# login attempts from sshd-session.
+write_guard_jail() { # ports
+  local tmp dir=${GUARD_JAIL%/*}
+  mkdir -p "$dir" || return 1
+  tmp=$(mktemp "$dir/.ip-browser.XXXXXX") || return 1
+  if ! cat > "$tmp" <<EOF
+# IP Browser: SSH against password guessing (written by its installer, removed by its uninstall).
+# An address that fails to log in 5 times within 10 minutes may not reach SSH for 10 minutes (SSH alone:
+# its tunnels go on); each new ban within a day lasts twice as long, up to a day.
+[sshd]
+enabled = true
+port = $1
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session
+maxretry = 5
+findtime = 10m
+bantime = 10m
+bantime.increment = true
+bantime.factor = 1
+bantime.maxtime = 1d
+banaction = nftables-multiport
+EOF
+  then rm -f "$tmp"; return 1; fi
+  chmod 644 "$tmp" && mv -f "$tmp" "$GUARD_JAIL"
+}
+record_guard() { record "$GUARD_ADDED" "$2"; record "$1" "$2"; }
+
+ensure_ssh_guard() { # attempt record
+  local rec=$1 kept before u failed=0 need=()
+  if kept=$(ssh_guard_present); then echo "kept $kept" > "$ETC/guard"; return 0; fi
+  if [ ! -d /etc/fail2ban ]; then record_guard "$rec" "dir /etc/fail2ban"; fi
+  if [ ! -e "$GUARD_JAIL" ]; then record_guard "$rec" "file $GUARD_JAIL"; fi
+  # the jail comes before the package: its first start already reads the journal (a distribution's own
+  # default may read /var/log/auth.log, which Debian 12 and later do not have, and fail)
+  write_guard_jail "$(ssh_ports)" || { GUARD_ERR="could not write $GUARD_JAIL"; return 1; }
+  dpkg_has fail2ban || need+=(fail2ban)
+  dpkg_has python3-systemd || need+=(python3-systemd)
+  if [ ${#need[@]} -gt 0 ]; then
+    before=$(installed_pkgs)
+    NEEDRESTART_SUSPEND=1 apt_install --no-install-recommends "${need[@]}" || failed=1
+    while read -r u; do
+      if [ -n "$u" ]; then record_guard "$rec" "pkg $u"; fi
+    done < <(comm -13 <(printf '%s\n' "$before") <(installed_pkgs))
+    if [ "$failed" = 1 ]; then GUARD_ERR="apt: $APT_ERR"; return 1; fi
+  fi
+  if ! systemctl is-enabled --quiet fail2ban.service 2>/dev/null; then
+    systemctl enable fail2ban.service >/dev/null 2>&1 || { GUARD_ERR="fail2ban could not be enabled"; return 1; }
+    record_guard "$rec" "enable fail2ban.service"
+  fi
+  systemctl reload-or-restart fail2ban.service >/dev/null 2>&1 || { GUARD_ERR="fail2ban did not start"; return 1; }
+  for _ in $(seq 1 30); do
+    if fail2ban-client status sshd >/dev/null 2>&1; then echo fail2ban > "$ETC/guard"; return 0; fi
+    sleep 1
+  done
+  GUARD_ERR="fail2ban started without its sshd jail"
+  return 1
+}
+
+# Unattended security fixes are on: the package, its switch, and apt's daily timer that runs it.
+updates_on() {
+  local v=""
+  dpkg_has unattended-upgrades || return 1
+  eval "$(apt-config shell v APT::Periodic::Unattended-Upgrade 2>/dev/null)" || return 1
+  [ -n "$v" ] && [ "$v" != 0 ] || return 1
+  systemctl is-enabled --quiet apt-daily.timer 2>/dev/null && systemctl is-enabled --quiet apt-daily-upgrade.timer 2>/dev/null
+}
+record_updates() { record "$UPDATES_ADDED" "$2"; record "$1" "$2"; }
+
+ensure_security_updates() { # attempt record
+  local rec=$1 before u v="" t failed=0 tmp
+  # a release whose mirrors are gone (release_archive) gets no security fixes any more: nothing to turn on
+  if [ -n "$APT_ARCHIVE" ]; then echo ended > "$ETC/updates"; return 0; fi
+  if updates_on; then echo kept > "$ETC/updates"; return 0; fi
+  if ! dpkg_has unattended-upgrades; then
+    before=$(installed_pkgs)
+    NEEDRESTART_SUSPEND=1 apt_install --no-install-recommends unattended-upgrades || failed=1
+    while read -r u; do
+      if [ -n "$u" ]; then record_updates "$rec" "pkg $u"; fi
+    done < <(comm -13 <(printf '%s\n' "$before") <(installed_pkgs))
+    if [ "$failed" = 1 ]; then UPDATES_ERR="apt: $APT_ERR"; return 1; fi
+  fi
+  eval "$(apt-config shell v APT::Periodic::Unattended-Upgrade 2>/dev/null)" || v=""
+  if [ -z "$v" ] || [ "$v" = 0 ]; then
+    if [ ! -e "$UPDATES_CONF" ]; then record_updates "$rec" "file $UPDATES_CONF"; fi
+    # after 20auto-upgrades, the switch Debian's and Ubuntu's own setup writes
+    tmp=$(mktemp "${UPDATES_CONF%/*}/.ip-browser.XXXXXX") || return 1
+    printf '%s\n' '// IP Browser: security fixes install themselves (written by its installer, removed by its uninstall).' \
+      "// Which fixes, and that the server never restarts for them, stay unattended-upgrades' own settings." \
+      'APT::Periodic::Update-Package-Lists "1";' 'APT::Periodic::Unattended-Upgrade "1";' > "$tmp" \
+      && chmod 644 "$tmp" && mv -f "$tmp" "$UPDATES_CONF" || { rm -f "$tmp"; UPDATES_ERR="could not write $UPDATES_CONF"; return 1; }
+  fi
+  for t in apt-daily.timer apt-daily-upgrade.timer; do
+    if ! systemctl is-enabled --quiet "$t" 2>/dev/null; then
+      systemctl enable --now "$t" >/dev/null 2>&1 || { UPDATES_ERR="$t could not be enabled"; return 1; }
+      record_updates "$rec" "enable $t"
+    fi
+  done
+  updates_on || { UPDATES_ERR="unattended-upgrades is still off"; return 1; }
+  echo on > "$ETC/updates"
+}
+
+# A part that failed: take back what this attempt added for it, and its lines from the server's record.
+forget_added() { # attempt record, server record
+  [ -s "$1" ] || return 0
+  undo_added "$1" || true
+  if [ -f "$2" ]; then grep -vxF -f "$1" "$2" > "$2.tmp" || true; mv -f "$2.tmp" "$2"; fi
+  : > "$1"
+}
+
+protect_server() { # attempt directory
+  GUARD_ERR=""; UPDATES_ERR=""
+  if ! ensure_ssh_guard "$1/guard-added"; then
+    forget_added "$1/guard-added" "$GUARD_ADDED"
+    echo failed > "$ETC/guard"
+    warn ssh_guard_failed "SSH protection against password guessing (fail2ban) is not set up: $GUARD_ERR"
+  fi
+  if ! ensure_security_updates "$1/updates-added"; then
+    forget_added "$1/updates-added" "$UPDATES_ADDED"
+    echo failed > "$ETC/updates"
+    warn security_updates_failed "automatic security updates are not turned on: $UPDATES_ERR"
+  elif [ "$(cat "$ETC/updates")" = ended ]; then
+    warn security_updates_ended "${PRETTY_NAME:-this release} gets no security fixes any more: its support has ended"
+  fi
+}
+
 tx_snapshot() {
   local bk f
-  bk=$(mktemp -d /run/ip-browser-tx.XXXXXX)
-  chmod 700 "$bk"
-  cp -a "$ETC/devices" "$bk/devices"
-  for f in hysteria.yaml xray.json Caddyfile; do
-    [ -f "$ETC/$f" ] && cp -a "$ETC/$f" "$bk/$f"
+  bk=$(mktemp -d /run/ip-browser-tx.XXXXXX) || return 1
+  if ! cp -a "$ETC/devices" "$bk/devices"; then rm -rf "$bk"; return 1; fi
+  for f in hysteria.yaml xray.json Caddyfile hop.nft src; do
+    if [ -f "$ETC/$f" ] && ! cp -a "$ETC/$f" "$bk/$f"; then rm -rf "$bk"; return 1; fi
   done
+  if [ -f "$DNS_CONF" ] && ! cp -a "$DNS_CONF" "$bk/resolver.conf"; then rm -rf "$bk"; return 1; fi
   echo "$bk"
 }
 
 tx_rollback() { # backup_dir
   local bk=$1 f
   [ -d "$bk" ] || return 0
-  rm -rf "$ETC/devices"
-  cp -a "$bk/devices" "$ETC/devices"
-  for f in hysteria.yaml xray.json Caddyfile; do
-    [ -f "$bk/$f" ] && cp -a "$bk/$f" "$ETC/$f"
+  systemctl stop ip-browser-hop.service ip-browser-xray.service || return 1
+  if [ -f "$ETC/xhttp-ok" ]; then systemctl stop ip-browser-web.service || return 1; fi
+  rm -rf "$ETC/devices" || return 1
+  cp -a "$bk/devices" "$ETC/devices" || return 1
+  for f in hysteria.yaml xray.json Caddyfile hop.nft src; do
+    if [ -f "$bk/$f" ]; then cp -a "$bk/$f" "$ETC/$f" || return 1
+    else rm -f "$ETC/$f" || return 1; fi
   done
-  fix_permissions
-  systemctl restart ip-browser-hop.service ip-browser-xray.service >/dev/null 2>&1 || true
-  if [ -f "$ETC/xhttp-ok" ]; then systemctl restart ip-browser-web.service >/dev/null 2>&1 || true; fi
+  if [ -f "$bk/resolver.conf" ]; then cp -a "$bk/resolver.conf" "$DNS_CONF" || return 1; RESOLVER_CHANGED=1; fi
+  fix_permissions || return 1
+  restart_all_tx || return 1
   rm -rf "$bk"
 }
 
 write_units() {
+  # the cores start after the local resolver only when it is in use; otherwise the units stay as they were
+  local after_dns=""; if [ "$(saved_dns_mode)" = local ]; then after_dns=" $DNS_UNIT"; fi
   cat > /etc/systemd/system/ip-browser-hop.service <<EOF
 [Unit]
 Description=IP Browser HOP (Hysteria 2 + Salamander)
-After=network-online.target
+After=network-online.target ip-browser-hop-ports.service$after_dns
 Wants=network-online.target
+Requires=ip-browser-hop-ports.service
 [Service]
 User=ipbrowser
 ExecStart=$LIB/hysteria server --disable-update-check -c $ETC/hysteria.yaml
@@ -393,7 +923,8 @@ EOF
   cat > /etc/systemd/system/ip-browser-xray.service <<EOF
 [Unit]
 Description=IP Browser XHTTP core (Xray)
-After=network-online.target
+After=network-online.target ip-browser-hop-ports.service$after_dns
+Requires=ip-browser-hop-ports.service
 [Service]
 User=ipbrowser
 ExecStart=$LIB/xray run -c $ETC/xray.json
@@ -410,7 +941,8 @@ EOF
   cat > /etc/systemd/system/ip-browser-web.service <<EOF
 [Unit]
 Description=IP Browser website front (Caddy)
-After=network-online.target ip-browser-xray.service
+After=network-online.target ip-browser-xray.service ip-browser-hop-ports.service
+Requires=ip-browser-hop-ports.service
 [Service]
 User=ipbrowser
 Environment=XDG_DATA_HOME=/var/lib/ip-browser XDG_CONFIG_HOME=/var/lib/ip-browser
@@ -428,18 +960,80 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 EOF
+  if [ "$(saved_dns_mode)" = local ]; then
+    cat > "/etc/systemd/system/$DNS_UNIT" <<EOF
+[Unit]
+Description=IP Browser resolver (Unbound, recursive from the exit address, 127.0.0.1 only)
+After=network-online.target ip-browser-hop-ports.service
+Wants=network-online.target
+[Service]
+Type=notify
+User=ipbrowser
+ExecStart=/usr/sbin/unbound -d -p -c $DNS_CONF
+ExecReload=/bin/kill -HUP \$MAINPID
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=$DNS_DIR
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+[Install]
+WantedBy=multi-user.target
+EOF
+  fi
   systemctl daemon-reload
 }
 
-write_firewall() {
-  cat > "$ETC/hop.nft" <<EOF
+# The server's address policy, one nftables table, replaced in one transaction (the file creates
+# the table, deletes it and defines it again: no moment without the rules):
+# - prerouting: UDP 443 and the hop range on any address of the server reach Hysteria, which is
+#   bound to the exit source. Its obfuscated socket cannot choose an answer's source per packet;
+#   bound, it answers from the exit source, and conntrack turns each answer back into the address
+#   and port the client called, whatever the default route says and however many addresses the
+#   server has (a REDIRECT would take the interface's primary address instead);
+# - egress: a new connection the server parts open themselves (their DNS over HTTPS too, which
+#   neither binds) that does not start from the exit source is rewritten to it. This keeps the
+#   pinned source even when it is no longer assigned locally. Any upstream NAT remains external.
+# Checked by nftables before it replaces the live file.
+write_nft() {
+  local tmp uid src
+  uid=$(id -u ipbrowser) || return 1
+  src=$(cat "$ETC/src" 2>/dev/null)
+  [ -n "$src" ] || return 1
+  tmp=$(mktemp "$ETC/.hop.nft.XXXXXX")
+  cat > "$tmp" <<EOF
+table inet ip_browser
+delete table inet ip_browser
 table inet ip_browser {
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
-		udp dport $HOP_RANGE redirect to :443
+		fib daddr type local udp dport { 443, $HOP_RANGE } dnat ip to $src:443
+	}
+	chain egress {
+		type nat hook postrouting priority srcnat; policy accept;
+		meta skuid $uid oifname != "lo" ip saddr != $src counter snat ip to $src
 	}
 }
 EOF
+  if ! nft -c -f "$tmp" >/dev/null 2>&1; then rm -f "$tmp"; return 1; fi
+  mv -f "$tmp" "$ETC/hop.nft"
+  chmod 644 "$ETC/hop.nft"
+}
+
+write_firewall() {
+  write_nft || fail firewall "nftables refused the hop range and exit rules"
   cat > /etc/systemd/system/ip-browser-hop-ports.service <<EOF
 [Unit]
 Description=IP Browser HOP port range
@@ -447,14 +1041,15 @@ After=nftables.service network-pre.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'nft delete table inet ip_browser 2>/dev/null; nft -f $ETC/hop.nft'
+ExecStart=/usr/sbin/nft -f $ETC/hop.nft
+ExecReload=/usr/sbin/nft -f $ETC/hop.nft
 ExecStop=/bin/sh -c 'nft delete table inet ip_browser 2>/dev/null || true'
 [Install]
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   systemctl enable --now ip-browser-hop-ports.service >/dev/null 2>&1 || fail firewall "nftables rule for the hop range was refused"
-  systemctl restart ip-browser-hop-ports.service
+  systemctl reload-or-restart ip-browser-hop-ports.service
   fix_permissions
   open_port 443/udp; open_port 20000:29999/udp
   if [ "$WEB_PORTS_BUSY" = 0 ]; then open_port 443/tcp; open_port 80/tcp; fi
@@ -554,7 +1149,8 @@ reconcile_keys() {
             echo "restrict,command=\"$MANAGE --ssh\" ssh-ed25519 $blob ip-browser:$dev" >> "$ak_tmp"
             echo "$f $blob $dev" >> "$list_tmp"
           else
-            gone=$((gone + 1))
+            # The key of a device this install replaced (--retire-device) goes with it, as asked: not a stray key.
+            case " ${RETIRE_DEVICES[*]-} " in *" $dev "*) ;; *) gone=$((gone + 1)) ;; esac
           fi ;;
         *) printf '%s\n' "$line" >> "$ak_tmp" ;;
       esac
@@ -604,10 +1200,23 @@ retire_previous() {
       rm -f "$ETC/devices/$d".*; changed=1
     fi
   done
-  if [ -n "$changed" ]; then write_configs || fail core "invalid config"; restart_all; fi
+  if [ -n "$changed" ]; then write_configs || fail core "invalid config"; write_nft || fail firewall "nftables refused the exit rule"; restart_all; fi
 }
 
 restart_all_tx() {
+  # The exit rule first: the server parts start only behind it.
+  if [ -f /etc/systemd/system/ip-browser-hop-ports.service ]; then
+    systemctl reload-or-restart ip-browser-hop-ports.service || return 1
+  fi
+  # Then the local resolver; it keeps its cache unless its configuration changed.
+  if [ "$(saved_dns_mode 2>/dev/null)" = local ]; then
+    systemctl enable "$DNS_UNIT" >/dev/null 2>&1 || return 4
+    if [ "${RESOLVER_CHANGED:-0}" = 1 ] || ! systemctl is-active --quiet "$DNS_UNIT"; then
+      systemctl restart "$DNS_UNIT" || return 4
+    fi
+    RESOLVER_CHANGED=0
+    resolver_ready || return 4
+  fi
   systemctl enable ip-browser-hop.service ip-browser-xray.service >/dev/null 2>&1
   systemctl restart ip-browser-hop.service ip-browser-xray.service || return 1
   if [ -f "$ETC/xhttp-ok" ] || { [ "$VERB" = install ] && [ -z "${WEB_DECIDED:-}" ] && [ "$WEB_PORTS_BUSY" = 0 ]; }; then
@@ -615,7 +1224,12 @@ restart_all_tx() {
     systemctl restart ip-browser-web.service || true
   fi
   sleep 2
-  systemctl is-active --quiet ip-browser-hop.service || return 2
+  # Hysteria is bound to the exit source: while the server does not hold it, Hysteria cannot start
+  # and systemd tries again every few seconds. The new configuration stays (a revoked device stays
+  # revoked); the installer has warned that nothing leaves until the address is back.
+  if local_address "$(cat "$ETC/src" 2>/dev/null)"; then
+    systemctl is-active --quiet ip-browser-hop.service || return 2
+  fi
   systemctl is-active --quiet ip-browser-xray.service || return 3
   return 0
 }
@@ -625,6 +1239,7 @@ restart_all() {
   restart_all_tx || rc=$?
   [ "$rc" -eq 0 ] && return 0
   [ "$rc" -eq 2 ] && fail hop_start "$(journalctl -u ip-browser-hop -n 3 --no-pager -o cat | tr '\n' ' ')"
+  [ "$rc" -eq 4 ] && fail dns_start "$(journalctl -u "$DNS_UNIT" -n 3 --no-pager -o cat | tr '\n' ' ')"
   fail core "$(journalctl -u ip-browser-xray -n 3 --no-pager -o cat | tr '\n' ' ')"
 }
 
@@ -801,11 +1416,11 @@ authorize_key() {
 
 # Application-owned files whose contents may change during an installation.
 # Package installation is a preflight step. OS package state belongs to apt.
-install_units=(ip-browser-hop.service ip-browser-xray.service ip-browser-web.service ip-browser-hop-ports.service)
+install_units=(ip-browser-hop.service ip-browser-xray.service ip-browser-web.service ip-browser-hop-ports.service "$DNS_UNIT")
 install_ports=(443/udp 20000:29999/udp 443/tcp 80/tcp)
 
 install_paths() {
-  printf '%s\n' "$ETC" "$LIB" /var/lib/ip-browser "$MANAGE" "$SUDOERS"
+  printf '%s\n' "$ETC" "$LIB" /var/lib/ip-browser "$MANAGE" "$SUDOERS" "$DNS_CONF" "$DNS_DIR" "$GUARD_JAIL" "$UPDATES_CONF"
   printf '/etc/systemd/system/%s\n' "${install_units[@]}"
 }
 
@@ -819,7 +1434,7 @@ install_key_lines() { # managed|other
 }
 
 install_snapshot() {
-  local f u home unit port rule
+  local f u home unit port rule tables
   install_backup=$(mktemp -d /var/lib/.ip-browser-install.XXXXXX)
   trap 'finish_install "$?"' EXIT
   trap 'exit 129' HUP
@@ -834,7 +1449,12 @@ install_snapshot() {
     systemctl is-enabled "$unit" > "$install_backup/$unit.enabled" 2>/dev/null || true
     if systemctl is-active --quiet "$unit"; then touch "$install_backup/$unit.active"; fi
   done
-  nft list table inet ip_browser > "$install_backup/nft" 2>/dev/null || true
+  tables=$(nft list tables) || fail firewall "could not read the previous exit rules"
+  if grep -qxF 'table inet ip_browser' <<< "$tables"; then
+    nft list table inet ip_browser > "$install_backup/nft" || fail firewall "could not save the previous exit rules"
+  else
+    : > "$install_backup/nft"
+  fi
   if getent passwd ipbrowser >/dev/null; then touch "$install_backup/user"; fi
   for u in $(admin_users); do
     home=$(getent passwd "$u" | cut -d: -f6)
@@ -889,11 +1509,20 @@ restore_install_firewall() {
   return "$failed"
 }
 
+restore_exit_rules() {
+  local rules
+  rules=$(cat "$1") || return 1
+  printf 'table inet ip_browser\ndelete table inet ip_browser\n%s\n' "$rules" | nft -f -
+}
+
 rollback_install() {
-  local bk=$1 f unit u home failed=0
+  local bk=$1 f unit u home state failed=0
   # Stop the attempted services so they cannot write while their preimage is restored.
   for unit in "${install_units[@]}"; do
-    if systemctl is-active --quiet "$unit"; then systemctl stop "$unit" || failed=1; fi
+    state=$(systemctl show -p ActiveState --value "$unit") || return 1
+    case "$state" in
+      active|activating|reloading|deactivating|refreshing) systemctl stop "$unit" || return 1 ;;
+    esac
     case "$(systemctl is-enabled "$unit" 2>/dev/null || true)" in
       enabled|enabled-runtime) systemctl disable "$unit" || failed=1 ;;
     esac
@@ -920,16 +1549,33 @@ rollback_install() {
     fi
   done
   systemctl daemon-reload || failed=1
+  # the packages this attempt added for the local resolver
+  undo_added "$bk/resolver-added" || failed=1
+  # and what it added to protect the server
+  undo_added "$bk/guard-added" || failed=1
+  undo_added "$bk/updates-added" || failed=1
   restore_install_firewall "$bk" || failed=1
   for unit in "${install_units[@]}"; do
     case "$(cat "$bk/$unit.enabled")" in
       enabled) systemctl enable "$unit" || failed=1 ;;
       enabled-runtime) systemctl enable --runtime "$unit" || failed=1 ;;
     esac
-    if [ -f "$bk/$unit.active" ]; then systemctl start "$unit" || failed=1; fi
   done
-  if nft list table inet ip_browser >/dev/null 2>&1; then nft delete table inet ip_browser || failed=1; fi
-  if [ -s "$bk/nft" ]; then nft -f "$bk/nft" || failed=1; fi
+  [ "$failed" -eq 0 ] || return 1
+
+  # A legacy firewall unit may load rules on start. Start it with the tunnels stopped, then
+  # restore the exact kernel preimage in one transaction before starting any traffic service.
+  if [ -f "$bk/ip-browser-hop-ports.service.active" ]; then
+    systemctl start ip-browser-hop-ports.service || return 1
+  fi
+  restore_exit_rules "$bk/nft" || return 1
+  for unit in "${install_units[@]}"; do
+    if [ "$unit" = ip-browser-hop-ports.service ] || [ ! -f "$bk/$unit.active" ]; then
+      continue
+    fi
+    [ -s "$bk/nft" ] || return 1
+    systemctl start "$unit" || failed=1
+  done
   if [ ! -f "$bk/user" ] && getent passwd ipbrowser >/dev/null; then userdel ipbrowser || failed=1; fi
   return "$failed"
 }
@@ -937,6 +1583,7 @@ rollback_install() {
 finish_install() {
   local code=$1 restored=0
   trap - EXIT
+  [ -z "$APT_ARCHIVE" ] || rm -rf -- "$APT_ARCHIVE"
   trap '' HUP INT TERM PIPE
   if [ "${install_snapshot_ready:-0}" = 1 ] && [ "${install_committed:-0}" != 1 ]; then
     if [ "$code" -eq 0 ]; then code=1; fi
@@ -961,46 +1608,69 @@ esac
 
 case "$VERB" in
   install)
+    # Schema is the on-disk compatibility contract. Never overwrite a newer layout.
+    current_schema=$(cat "$ETC/schema" 2>/dev/null || echo 1)
+    case "$current_schema" in 1|2) ;; *) fail schema "unsupported server schema" ;; esac
     [ ! -f "$ETC/ip" ] && IS_FRESH=1
     [ -n "$DEVICE" ] || DEVICE="phone-$(rand 4)"
     step 1 "Checking the server"; install_packages
     install_snapshot
     if [ "$IS_FRESH" = 0 ]; then migrate_legacy; fi
-    step 2 "Downloading Hysteria $HY_VER, Xray $XRAY_VER, Caddy $CADDY_VER (checksums pinned)"; install_binaries
+    step 2 "Preparing downloads"; install_binaries
     step 3 "Creating keys"; ensure_secrets
+    # only a choice is saved: a server left on the default has no file, as before DNS modes existed
+    if [ -n "$INSTALL_DNS" ]; then
+      printf '%s\n' "$INSTALL_DNS" > "$ETC/dns-mode" || fail resolver "could not save the resolver mode"
+    fi
+    if [ "$(saved_dns_mode)" = local ]; then
+      step 3 "Installing the server's own resolver (Unbound)"; ensure_resolver "$install_backup/resolver-added"
+    fi
+    decide_source || fail no_ipv4 "could not save the local source for the exit"
     step 4 "Adding this device"; add_device_files "$DEVICE"
     step 5 "Writing the configuration"; write_configs || fail core "invalid server configuration"; write_units
     step 6 "Opening UDP 443 and the hop range"; write_firewall
     step 7 "Starting the tunnel"; restart_all
-    step 8 "Getting a certificate for the website front (up to 60 s)"
+    if [ "$WEB_PORTS_BUSY" = 0 ]; then step 8 "Getting a certificate"; fi
     if [ "$WEB_PORTS_BUSY" = 0 ] && xhttp_ready 60 "$DEVICE"; then touch "$ETC/xhttp-ok"
     else
+      # Keep existing clients online. Roll back this installation
+      # through finish_install if an existing XHTTP endpoint cannot be verified.
       if [ -f "$ETC/xhttp-ok" ]; then
-        warn xhttp_unavailable "XHTTP is unavailable, the verified HOP route remains"
+        fail xhttp_unavailable "XHTTP check failed, restoring the previous installation"
       elif [ "$WEB_PORTS_BUSY" = 0 ]; then
-        warn no_certificate "Let's Encrypt gave no certificate for $(cat "$ETC/endpoint") (TCP 80 closed by the provider or NAT) - XHTTP is skipped"
+        warn no_certificate "Could not verify the TCP connection or obtain its certificate"
       fi
       rm -f "$ETC/xhttp-ok"
       systemctl disable --now ip-browser-web >/dev/null 2>&1 || true
       close_port 443/tcp; close_port 80/tcp
     fi
     WEB_DECIDED=1
+    step 9 "Protecting SSH against password guessing, turning on security updates"; protect_server "$install_backup"
     install_manager
     authorize_key
     retire_previous
     reconcile_keys
-    step 9 "Done"
+    # Leaving DNS mode «local»: the resolver goes only now, when nothing uses it any more.
+    if [ "$(saved_dns_mode)" != local ] && { [ -e "/etc/systemd/system/$DNS_UNIT" ] || [ -e "$DNS_CONF" ] || [ -e "$DNS_ADDED" ]; }; then
+      remove_resolver
+    fi
+    step 10 "Done"
     result "{\"ip\":$(jstr "$(cat "$ETC/ip")"),\"device\":$(jstr "$DEVICE"),\"xhttp\":$([ -f "$ETC/xhttp-ok" ] && echo true || echo false),\"links\":$(links_for "$DEVICE")}"
     if [ -z "$PUBKEY" ]; then print_key "$DEVICE"; fi
     install_committed=1
     ;;
   add-device)
     [ -n "$DEVICE" ] || fail device "--device required"
+    valid_name "$DEVICE" || fail device "$DEVICE"
+    for existing in "$ETC/devices/$DEVICE.hy" "$ETC/devices/$DEVICE.id"; do
+      if [ -e "$existing" ] || [ -L "$existing" ]; then fail device_exists "$DEVICE"; fi
+    done
     migrate_legacy
-    bk=$(tx_snapshot)
+    bk=$(tx_snapshot) || fail core "could not save the previous configuration"
+    if ! decide_source; then rm -rf "$bk"; fail no_ipv4 "could not save the local source for the exit"; fi
     add_device_files "$DEVICE"
-    if ! write_configs || ! restart_all_tx; then
-      tx_rollback "$bk"
+    if ! write_configs || ! write_nft || ! restart_all_tx; then
+      tx_rollback "$bk" || fail core "rollback failed; previous state is in $bk"
       fail core "failed to apply configuration for device $DEVICE; previous configuration restored"
     fi
     rm -rf "$bk"
@@ -1018,10 +1688,11 @@ case "$VERB" in
     # Without any device the tunnel has no user and cannot run: removing the last one is uninstall.
     [ "$count" -gt 1 ] || fail last_device "$DEVICE is the only device; to remove everything run: sudo $MANAGE uninstall"
     migrate_legacy
-    bk=$(tx_snapshot)
+    bk=$(tx_snapshot) || fail core "could not save the previous configuration"
+    if ! decide_source; then rm -rf "$bk"; fail no_ipv4 "could not save the local source for the exit"; fi
     rm -f "$ETC/devices/$DEVICE".*
-    if ! write_configs || ! restart_all_tx; then
-      tx_rollback "$bk"
+    if ! write_configs || ! write_nft || ! restart_all_tx; then
+      tx_rollback "$bk" || fail core "rollback failed; previous state is in $bk"
       fail core "failed to apply configuration after revoking $DEVICE; previous configuration restored"
     fi
     rm -rf "$bk"
@@ -1029,7 +1700,14 @@ case "$VERB" in
     result "{\"revoked\":$(jstr "$DEVICE")}"
     ;;
   status)
-    result "{\"ip\":$(jstr "$(cat "$ETC/ip" 2>/dev/null)"),\"hop\":\"$(systemctl is-active ip-browser-hop)\",\"xray\":\"$(systemctl is-active ip-browser-xray)\",\"web\":\"$(systemctl is-active ip-browser-web)\",\"versions\":$(jstr "$(cat "$LIB/versions" 2>/dev/null)")}"
+    dns=$(saved_dns_mode 2>/dev/null || echo invalid); resolver=none
+    if [ "$dns" = local ]; then
+      resolver=$(systemctl is-active "$DNS_UNIT" 2>/dev/null || true)
+      if [ "$resolver" = active ] && ! resolver_ready; then resolver=not-listening; fi
+    fi
+    guard=$(cat "$ETC/guard" 2>/dev/null || echo none)
+    if [ "$guard" = fail2ban ] && ! systemctl is-active --quiet fail2ban.service; then guard=fail2ban-inactive; fi
+    result "{\"ip\":$(jstr "$(cat "$ETC/ip" 2>/dev/null)"),\"guard\":$(jstr "$guard"),\"updates\":$(jstr "$(cat "$ETC/updates" 2>/dev/null || echo none)"),\"hop\":\"$(systemctl is-active ip-browser-hop)\",\"xray\":\"$(systemctl is-active ip-browser-xray)\",\"web\":\"$(systemctl is-active ip-browser-web)\",\"dns\":$(jstr "$dns"),\"resolver\":$(jstr "$resolver"),\"versions\":$(jstr "$(cat "$LIB/versions" 2>/dev/null)")}"
     ;;
   uninstall)
     migrate_legacy
@@ -1037,9 +1715,29 @@ case "$VERB" in
     kept=""
     while read -r r; do kept="$kept$(jstr "ufw allow $r"),"; done < <(cat "$ETC/kept.ufw" 2>/dev/null)
     while read -r r; do kept="$kept$(jstr "firewall-cmd --add-port=$r"),"; done < <(cat "$ETC/kept.firewalld" 2>/dev/null)
-    systemctl disable --now ip-browser-hop ip-browser-xray ip-browser-web ip-browser-hop-ports >/dev/null 2>&1 || true
-    rm -f /etc/systemd/system/ip-browser-*.service; systemctl daemon-reload
+    # On Ubuntu a missing optional DNS unit can abort the entire disable --now
+    # operation. Keep the files until every installed service is actually stopped.
+    for unit in "${install_units[@]}"; do
+      state=$(systemctl show -p ActiveState --value "$unit") || fail uninstall "cannot inspect $unit"
+      case "$state" in
+        inactive|failed) ;;
+        *) systemctl stop "$unit" || fail uninstall "cannot stop $unit" ;;
+      esac
+      if [ -f "/etc/systemd/system/$unit" ]; then
+        systemctl disable "$unit" >/dev/null 2>&1 || fail uninstall "cannot disable $unit"
+      fi
+      state=$(systemctl show -p ActiveState --value "$unit") || fail uninstall "cannot verify $unit"
+      case "$state" in inactive|failed) ;; *) fail uninstall "$unit is still running" ;; esac
+    done
+    for unit in "${install_units[@]}"; do rm -f -- "/etc/systemd/system/$unit"; done
+    systemctl daemon-reload
+    # the local resolver: its files and exactly what was added for it
+    rm -f "$DNS_CONF"; rm -rf "$DNS_DIR"
+    undo_added "$DNS_ADDED" || warn resolver_cleanup "some of what was added for the local resolver stays: $(tr '\n' ' ' < "$DNS_ADDED")"
     nft delete table inet ip_browser 2>/dev/null || true
+    # the server's protection: exactly what was added for it (an administrator's own stays)
+    undo_added "$GUARD_ADDED" || warn guard_cleanup "some of what was added to protect SSH stays: $(tr '\n' ' ' < "$GUARD_ADDED")"
+    undo_added "$UPDATES_ADDED" || warn updates_cleanup "some of what was added for security updates stays: $(tr '\n' ' ' < "$UPDATES_ADDED")"
     # exactly the firewall openings and management keys this installer added
     while read -r r; do close_port "$r"; done < <(cat "$ETC/added.ufw" 2>/dev/null)
     while read -r r; do close_port "$(printf '%s' "$r" | tr '-' ':')"; done < <(cat "$ETC/added.firewalld" 2>/dev/null)
@@ -1056,7 +1754,7 @@ case "$VERB" in
     done
     rm -f "$SUDOERS" "$MANAGE"
     rm -rf "$ETC" "$LIB" /var/lib/ip-browser
-    userdel ipbrowser 2>/dev/null || true
+    if getent passwd ipbrowser >/dev/null; then userdel ipbrowser || fail uninstall "cannot remove service account"; fi
     if [ -n "$kept" ]; then
       echo "Left as they were (they may be yours, remove them if not): $(echo "${kept%,}" | tr -d '"' | sed 's/,/; /g')"
     fi

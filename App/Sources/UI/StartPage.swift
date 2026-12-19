@@ -9,11 +9,15 @@ final class StartPageModel: ObservableObject {
         case verified(server: String, ip: String)
         case mismatch(expected: String, seen: String)
         case failed(String)
+        /// «Напрямую»: no server, sites see this iPhone's address.
+        case direct
     }
     @Published var status: Status = .noServer
     var open: (URL) -> Void = { _ in }
     var install: () -> Void = {}
     var haveKey: () -> Void = {}
+    /// Switch to «Напрямую» (the welcome page offers it).
+    var direct: () -> Void = {}
     var servers: () -> Void = {}
     var acceptExit: (String) -> Void = { _ in }
     var retry: () -> Void = {}
@@ -123,6 +127,17 @@ struct StartPageView: View {
                     .buttonStyle(.borderedProminent).controlSize(.large).accessibilityIdentifier("homePrimary")
                 Button(action: model.haveKey) { Text(L("home.haveKey")).frame(maxWidth: .infinity) }
                     .buttonStyle(.bordered).controlSize(.large).accessibilityIdentifier("homeSecondary")
+                Button(action: model.direct) {
+                    Label(L("home.direct"), systemImage: "network").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderless).controlSize(.large).accessibilityIdentifier("homeDirect")
+                Text(L("home.direct.hint")).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        case .direct:
+            card(icon: "network", tint: .blue, title: L("profile.direct"), text: L("start.direct")) {
+                Button(action: model.servers) { Text(L("profiles")).frame(maxWidth: .infinity) }.buttonStyle(.bordered)
+                    .controlSize(.large)
             }
         case .connecting(let title, let detail):
             card(

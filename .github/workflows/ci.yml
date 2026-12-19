@@ -27,7 +27,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Vendor/LibXray.xcframework
-          key: libxray-${{ hashFiles('tools/build-libxray.sh') }}
+          key: libxray-${{ hashFiles('tools/build-libxray.sh', 'Kit/*.go') }}
       - if: steps.libxray.outputs.cache-hit != 'true'
         run: tools/build-libxray.sh
       - run: brew install xcodegen

@@ -1,1 +1,1 @@
-Every website from your own server's IP address. Set up your server in a few taps.
+Choose a server for each profile and check the IP address websites see. Switch servers while keeping your tabs and sign-ins.

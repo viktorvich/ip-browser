@@ -1,4 +1,22 @@
-# Changelog
+# IPSurf for iPhone
+
+## 1.0.5 · build 58
+
+- Server profiles check each connection against the accepted exit. An unrelated endpoint in a key can be left out without losing the verified paths to the selected server.
+- Servers, subscriptions and browser profiles now have separate lifetimes. Switch a profile’s server without discarding its tabs or sign-ins. Direct uses the device’s connection.
+- Import HTTPS subscriptions and supported server lists. Automatic refresh uses a verified server. The country display includes a separate Google result when it differs.
+- Connect to an IPv4 server on IPv6-only networks with DNS64 and NAT64. Build 58 handles the case where the system resolver returns the IPv4 literal.
+- Server setup accepts supported SSH keys and a key generated on this iPhone. The leak test distinguishes Direct from a server profile.
+
+## 1.0.4 · server setup
+
+- Added SSH sign-in rate limiting and automatic security updates to the installer. Improved messages for login failures, ports and certificates.
+- These changes are included in 1.0.5.
+
+## 1.0.3
+
+- Updated server setup and removal. The console command checks the installer’s SHA-256 before running it.
+- Improved handling of network changes, connection checks and recovery.
 
 ## 1.0.2 — 2026-11-29
 

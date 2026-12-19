@@ -1,37 +1,119 @@
 import Foundation
+import Network
 
-/// IPv6-only networks with NAT64/DNS64 (some carriers; the network App Review uses). The tunnel core and
-/// the SSH client dial literal addresses themselves, and an IPv4 literal has no route there. As Apple
-/// documents («Supporting IPv6-only Networks»), getaddrinfo with AI_DEFAULT turns an IPv4 literal into the
-/// IPv6 address this network synthesizes for it; on any other network it returns the IPv4 address itself,
-/// and nothing changes. The TLS name and the exit the browser expects stay the IPv4 address.
+/// Resolve only the server endpoint. The original host remains the TLS identity, the pinned
+/// SSH host and the expected exit. Names and page destinations never go to this resolver.
 enum NAT64 {
-    /// The address to dial for `host` on the current network: the synthesized IPv6 address when this network
-    /// has no IPv4 route, otherwise nil (dial `host` as it is). Only IPv4 literals are looked at.
     static func address(for host: String) -> String? {
-        guard IPv4Literal.isValid(host) else { return nil }
+        Resolver().address(for: host)
+    }
+
+    /// The prefix belongs to the current network. Share discovery across a single configuration
+    /// (including UDP hops), then discard it so a network change cannot reuse a stale prefix.
+    final class Resolver {
+        private let discover: () -> [IPv6Address]
+        private lazy var prefix = Prefix.discover(in: discover())
+
+        init(discover: @escaping () -> [IPv6Address] = { lookup("ipv4only.arpa.", family: AF_INET6) }) {
+            self.discover = discover
+        }
+
+        func address(for host: String) -> String? {
+            guard IPv4Literal.isValid(host), let ip = IPv4Address(host) else { return nil }
+            return resolve(ip, system: lookup(host, family: AF_UNSPEC), noRoute: noIPv4Route(to: ip))
+        }
+
+        // AI_DEFAULT can return an IPv4 literal even with no IPv4 route. Only in that case
+        // ask the network's DNS64 for its prefix. Never assume a fixed well-known prefix.
+        func resolve(_ ip: IPv4Address, system: [IPv6Address], noRoute: @autoclosure () -> Bool) -> String? {
+            if let native = system.first(where: { !$0.isIPv4Mapped }) { return numericHost(native) }
+            guard noRoute() else { return nil }
+            return prefix?.embed(ip).flatMap(numericHost)
+        }
+    }
+
+    private static func numericHost(_ address: IPv6Address) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        return address.rawValue.withUnsafeBytes { bytes in
+            guard inet_ntop(AF_INET6, bytes.baseAddress, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                return nil
+            }
+            return String(cString: buffer)
+        }
+    }
+
+    /// Connecting a UDP socket selects a route locally. No packet is sent. Permissions errors
+    /// and indeterminate results must not cause us to substitute a different destination.
+    private static func noIPv4Route(to address: IPv4Address) -> Bool {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var target = sockaddr_in()
+        target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        target.sin_family = sa_family_t(AF_INET)
+        target.sin_port = UInt16(443).bigEndian
+        target.sin_addr = address.rawValue.withUnsafeBytes { $0.loadUnaligned(as: in_addr.self) }
+        return withUnsafePointer(to: &target) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                guard Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) < 0 else { return false }
+                return errno == ENETUNREACH
+            }
+        }
+    }
+
+    private static func lookup(_ host: String, family: Int32) -> [IPv6Address] {
         var hints = addrinfo()
-        hints.ai_family = AF_UNSPEC
+        hints.ai_family = family
         hints.ai_socktype = SOCK_DGRAM
-        hints.ai_flags = AI_DEFAULT
+        hints.ai_flags = family == AF_UNSPEC ? AI_DEFAULT : 0
         var list: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, nil, &hints, &list) == 0, let first = list else { return nil }
-        defer { freeaddrinfo(list) }
-        var v6: String?
+        guard getaddrinfo(host, nil, &hints, &list) == 0, let first = list else { return [] }
+        defer { freeaddrinfo(first) }
+        var results = [IPv6Address]()
         var cursor: UnsafeMutablePointer<addrinfo>? = first
         while let info = cursor {
-            if info.pointee.ai_family == AF_INET { return nil }  // an IPv4 route exists: dial as it is
-            if info.pointee.ai_family == AF_INET6, v6 == nil, let sockaddr = info.pointee.ai_addr {
-                var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-                sockaddr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
-                    var address = sin6.pointee.sin6_addr
-                    _ = inet_ntop(AF_INET6, &address, &text, socklen_t(INET6_ADDRSTRLEN))
-                }
-                v6 = String(cString: text)
+            defer { cursor = info.pointee.ai_next }
+            if info.pointee.ai_family == AF_INET { return [] }
+            guard info.pointee.ai_family == AF_INET6, let sockaddr = info.pointee.ai_addr else { continue }
+            let bytes = sockaddr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                withUnsafeBytes(of: $0.pointee.sin6_addr) { Data($0) }
             }
-            cursor = info.pointee.ai_next
+            if let v6 = IPv6Address(bytes) { results.append(v6) }
         }
-        return v6
+        return results
+    }
+
+    /// RFC 7050 discovery, using the six RFC 6052 layouts. For prefixes shorter than /96
+    /// the reserved octet at index 8 separates the IPv4 bytes (or precedes them for /64).
+    struct Prefix: Hashable {
+        private let bytes: [UInt8]
+
+        static func discover(in answers: [IPv6Address]) -> Prefix? {
+            var candidates = Set<Prefix>()
+            for answer in answers where !answer.isIPv4Mapped && !answer.isMulticast && !answer.isLinkLocal {
+                let raw = Array(answer.rawValue)
+                guard raw[8] == 0 else { continue }
+                for length in [4, 5, 6, 7, 8, 12] {
+                    let prefix = Prefix(bytes: Array(raw.prefix(length)))
+                    guard prefix.bytes.contains(where: { $0 != 0 }) else { continue }
+                    // Match the entire record, including the reserved octet and zero suffix.
+                    for last: UInt8 in [170, 171] where prefix.encoded([192, 0, 0, last]) == raw {
+                        candidates.insert(prefix)
+                    }
+                }
+            }
+            return candidates.count == 1 ? candidates.first : nil
+        }
+
+        private func encoded(_ ipv4: [UInt8]) -> [UInt8] {
+            var buf = bytes + ipv4
+            if bytes.count < 12 { buf.insert(0, at: 8) }
+            return buf + Array(repeating: 0, count: 16 - buf.count)
+        }
+
+        func embed(_ ip: IPv4Address) -> IPv6Address? {
+            IPv6Address(Data(encoded(Array(ip.rawValue))))
+        }
     }
 
     /// One core outbound with every IPv4 literal it dials (`address`, the hop list `remoteIPs`) replaced

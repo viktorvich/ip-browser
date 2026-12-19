@@ -1,5 +1,7 @@
 # Leaks past WebKit's proxy — what was measured and what IPSurf does
 
+These measurements describe server profiles and the builds named below. The Direct profile uses the device connection. A test of one page cannot cover every worker context or every network transition.
+
 iOS lets a browser route WebKit through a proxy (`WKWebsiteDataStore.proxyConfigurations`, iOS 17+). Some WebKit features ignore it and connect from the device itself, which reveals the device's real address. We measured them on iOS 26.4, 27.0 and 27.2 simulators and on an iPhone Air with iOS 26.3.1 (November 2026), with the tunnel up and a real exit server.
 
 ## Method
@@ -17,7 +19,7 @@ iOS lets a browser route WebKit through a proxy (`WKWebsiteDataStore.proxyConfig
 | DNS prefetch | Build 29 on physical iOS 26.3.1: unique page domains go to the home DNS, with and without strict mode; ordinary HTTPS still uses the server | From build 30, a native WebKit `ping` content rule blocks DNS-prefetch and preconnect before the resolver. Rules must compile before a profile gets a WebView. This also blocks auditing pings and sendBeacon; normal fetch/XHR stay available |
 | Kinds of one server | Before 21.11.2026 the core balanced the kinds by ping and only the chosen path was witnessed; after a network change pages were let through before the new core was witnessed | Every kind is witnessed through its own door; pages pass only through kinds whose exit is the server's, and a new core starts closed (pages wait up to 12 s). A kind that stops answering while browsing hands new connections to the other kind of the same server — never to another way out |
 | WebAuthn ROR | iOS 27.2: request went through the proxy | Passkeys switched off (`PublicKeyCredential` removed) |
-| Website DNS | Resolved by the server (the test showed the server's country resolver) | — |
+| Website DNS | Server profiles | The server resolves site names. Its operator’s resolver may forward requests to an upstream service in a different country. Direct uses the device network. |
 | Time zone | Pages saw the phone's zone (e.g. Moscow) next to the server's address | The server's zone in every window, frame and Blob worker: 7 of 7 contexts `Asia/Tashkent`, UTC+5 (iOS 27.2, exit in Tashkent, zone learned through the tunnel) |
 | Location | The request stayed unanswered (the app has no location permission) | Answered «denied» at once, like Safari |
 | User agent | WebKit's default without `Safari/`: an embedded browser | Safari's own: `… Version/27.2 Mobile/15E148 Safari/604.1`; Google sign-in page and Cloudflare Turnstile pass (20.11.2026) |
@@ -27,7 +29,7 @@ Not covered by any app: iOS system services (software updates, certificate statu
 
 ## Check it yourself
 
-In the app: **Settings → Leak test**. It reports the scope of the local checks and whether the DNS blocking rules are installed; its external DNS-test link opens through the active profile. The local page does not measure external DNS by itself. It shows the exit address, the number of WebRTC candidates, every frame where a leaking feature would be reachable, the clock pages see in every context and the location answer.
+In the app: **Settings → Leak test**. The page compares the profile's pinned address with an IPv4 service and a second service that can see IPv6. It also checks the protected page contexts, the clock, the location response and this profile's local storage marker. A check that times out or lacks an expected value is reported as incomplete. The page shows whether the WebKit DNS blocking rule is installed; its external DNS-test link opens through the active profile for a separate measurement.
 
 Not covered: if the public geolocation service used to learn the server's time zone (`Region.lookup`) cannot be reached through the tunnel, websites fall back to the device's own time zone until a later lookup succeeds. A site's service worker, or a worker loaded from an external script URL (rather than a `Blob`), also sees the phone's own time zone because WebKit runs no page user script there. Accept-Language and `navigator.language` stay the phone's language: they say which language you read, not where you are.
 

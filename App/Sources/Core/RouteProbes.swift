@@ -17,7 +17,7 @@ enum RouteProbes {
 
         var result: KindWitness {
             KindWitness(kind: door.kind, port: door.port, ip: witness.agreedIP, seconds: seconds,
-                        witnesses: witness.observations, reachedWitness: witness.reachedWitness)
+                        witnesses: witness.observations, reachedWitness: witness.reachedWitness, host: door.host)
         }
     }
 
@@ -38,7 +38,10 @@ enum RouteProbes {
 
     /// Collect each reply on main so a disagreement already observed in a partial
     /// round cannot be lost when we finish early.
-    static func verify(_ core: XrayEngine.Running, expected: String?, settleEarly: Bool,
+    /// `carrying`: the doors pages use now. A conflicting answer ends the round at once (the browser closes), unless
+    /// it comes through a door of another server that carries nothing: with the server's exit known such a door is
+    /// left out rather than closing the server (ExitVerdict.decide), so the round waits for the server's own doors.
+    static func verify(_ core: XrayEngine.Running, expected: String?, settleEarly: Bool, carrying: Set<Int> = [],
                        done: @escaping ([KindWitness]) -> Void) {
         guard !core.doors.isEmpty else {
             done([])
@@ -74,7 +77,14 @@ enum RouteProbes {
             }
             switch ExitVerdict.decide(observed.map(\.result), expected: expected) {
             case .kindsDiffer, .mismatch:
-                if settleEarly { finish() }
+                // Wait for the server's own doors only while every other answer looks like another server's door
+                // (it sees exactly the address it dials) and none of them carries pages now.
+                let anotherServerOnly = observed.allSatisfy { o in
+                    let seen = Set(o.witness.observations)
+                    return seen.isEmpty || seen == [expected]
+                        || (o.door.host.map { seen == [$0] && !carrying.contains(o.door.port) } ?? false)
+                }
+                if expected == nil || !anotherServerOnly { finish() }
             case .open(_, let confirmed):
                 if settleEarly, grace == nil, let first = confirmed.first {
                     let task = DispatchWorkItem { finish() }

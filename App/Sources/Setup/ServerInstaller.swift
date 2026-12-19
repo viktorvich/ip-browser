@@ -1,12 +1,13 @@
 import Crypto
 import Foundation
+import NIOSSH
 import UIKit
 
 /// «Свой сервер в несколько нажатий» (the AmneziaVPN way): the person gives the address
-/// and root password of a fresh VPS; the app connects over SSH, runs its bundled
-/// installer (Server/install.sh) and receives this device's keys. The app adds its own
-/// ed25519 key for later management (more devices, revoking one), so the password is
-/// used once and never stored.
+/// and root password (or an SSH key: their own, or this iPhone's added at the hoster) of a
+/// fresh VPS; the app connects over SSH, runs its bundled installer (Server/install.sh) and
+/// receives this device's keys. The app adds its own ed25519 key for later management (more
+/// devices, revoking one), so the password or the person's key is used once and never stored.
 enum ServerInstaller {
     struct Progress {
         let step: Int
@@ -46,16 +47,17 @@ enum ServerInstaller {
     /// Install (or reinstall) on the person's server. `pinnedHostKey`: the key this phone knows
     /// for that address (nil on first contact, or when the person confirmed a reinstalled server).
     static func install(
-        host: String, port: Int, user: String, password: String, name: String, pinnedHostKey: String? = nil,
-        progress: @escaping (Progress) -> Void
+        host: String, port: Int, user: String, password: String, login: SSHExec.Auth? = nil, name: String,
+        pinnedHostKey: String? = nil, progress: @escaping (Progress) -> Void
     ) async throws -> ServerProfile {
         let key = Curve25519.Signing.PrivateKey()
         let device = deviceName()
         DispatchQueue.main.async {
-            progress(Progress(step: 0, total: 9, text: String(format: L("install.connecting"), host)))
+            progress(Progress(step: 0, total: 10, text: String(format: L("install.connecting"), host)))
         }
         let ssh = try await connectWithRetry(
-            host: host, port: port, user: user, auth: .password(password), pinned: pinnedHostKey, progress: progress)
+            host: host, port: port, user: user, auth: login ?? .password(password), pinned: pinnedHostKey,
+            progress: progress)
         defer { ssh.close() }
         var result: [String: Any]?
         var problem: InstallProblem?
@@ -64,6 +66,8 @@ enum ServerInstaller {
         var sudoNeedsPassword = false
         if user != "root" {
             do { try await ssh.run("sudo -n true", timeout: 30) } catch { sudoNeedsPassword = true }
+            // A key login has no password for sudo to take.
+            if sudoNeedsPassword, password.isEmpty { throw InstallProblem(code: "sudo_none", detail: "", host: host) }
         }
         // The script goes to a private file of the login user first, then runs as root from that
         // file: the server keeps a root-owned copy behind its management command, and a sudo
@@ -137,10 +141,11 @@ enum ServerInstaller {
             } catch {
                 ssh.close()
                 let problem = InstallProblem.ssh(error, session: ssh)
+                    .throughGuessingProtection(port: port, knownServer: pinned != nil)
                 last = problem
                 guard ["reset", "server_closed", "timeout"].contains(problem.code), attempt < 3 else { throw problem }
                 DispatchQueue.main.async {
-                    progress(Progress(step: -1, total: 9, text: String(format: L("install.retry"), attempt + 1)))
+                    progress(Progress(step: -1, total: 10, text: String(format: L("install.retry"), attempt + 1)))
                 }
                 try? await Task.sleep(nanoseconds: UInt64(attempt) * 4_000_000_000)
             }
@@ -175,7 +180,7 @@ enum ServerInstaller {
         let ssh: SSHExec
         do {
             ssh = try await connectWithRetry(
-                host: m.host, port: m.port, user: m.user, auth: .key(key),
+                host: m.host, port: m.port, user: m.user, auth: .key(NIOSSHPrivateKey(ed25519Key: key)),
                 pinned: m.hostKey.isEmpty ? nil : m.hostKey, progress: { _ in })
         } catch let problem as InstallProblem where problem.code == "auth" {
             // The server no longer knows this phone's key (reinstalled or cleaned up).
@@ -218,7 +223,7 @@ enum ServerInstaller {
         } else if line.hasPrefix("@@warn ") {
             let parts = line.dropFirst(7).split(separator: " ", maxSplits: 1).map(String.init)
             let text = "⚠︎ " + L("warn.\(parts.first ?? "")")
-            DispatchQueue.main.async { progress(Progress(step: -1, total: 9, text: text)) }
+            DispatchQueue.main.async { progress(Progress(step: -1, total: 10, text: text)) }
         } else if line.hasPrefix("@@step ") {
             let parts = line.dropFirst(7).split(separator: " ", maxSplits: 2).map(String.init)
             if parts.count == 3, let s = Int(parts[0]), let t = Int(parts[1]) {

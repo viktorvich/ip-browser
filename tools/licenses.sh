@@ -1,9 +1,10 @@
 #!/bin/bash
 # App/Resources/licenses.txt = tools/licenses-header.txt + the full license and notice texts of
-# EVERY component compiled into the app: each Go module linked into LibXray (from the libXray
-# work tree tools/build-libxray.sh left), the Go standard library, and each Swift package the
+# EVERY component compiled into the app: each Go module linked into LibXray (from the binding
+# module tools/build-libxray.sh left), the Go standard library, and each Swift package the
 # app resolved (Package.resolved). Run on the Mac after tools/build-libxray.sh and a resolve.
-#   tools/licenses.sh <libXray work dir> <SwiftPM checkouts dir>
+# Kit (ipsurf.invalid/ipsurfkit) is this app's own code, under its license.
+#   tools/licenses.sh <binding module dir> <SwiftPM checkouts dir>
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 LX=$1; SPM=$2
@@ -18,13 +19,13 @@ show() { sed -E 's/ ?<[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+>//g' "$1"; }
   cat "$ROOT/tools/licenses-header.txt"
   printf '\n\nFULL TEXTS\n\n'
   cd "$LX"
-  # the main module (libXray itself) has no version in the module graph: its tag stands there
-  main=$(git -C "$LX" describe --tags 2>/dev/null || echo source)
-  go list -deps -f '{{with .Module}}{{.Path}} {{if .Version}}{{.Version}}{{else}}MAIN{{end}} {{.Dir}}{{end}}' . ./cgo_bridge | sort -u | while read -r path version dir; do
+  GOFLAGS=-mod=mod GONOSUMDB=ipsurf.invalid GOPROXY=off go list -deps \
+    -f '{{with .Module}}{{.Path}} {{.Version}} {{.Dir}}{{end}}' \
+    github.com/xtls/libxray ipsurf.invalid/ipsurfkit golang.org/x/mobile/bind/seq | sort -u | while read -r path version dir; do
     [ -n "$dir" ] || continue
+    [ "$path" = ipsurf.invalid/ipsurfkit ] && continue
     files=$(texts "$dir")
     [ -n "$files" ] || { echo "no license file in $path $version" >&2; exit 1; }
-    [ "$version" = MAIN ] && version=$main
     printf '=== %s %s (Go module, linked into LibXray) ===\n\n' "$path" "$version"
     for f in $files; do show "$f"; printf '\n\n'; done
   done

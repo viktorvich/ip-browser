@@ -4,13 +4,13 @@ import NIOCore
 import NIOPosix
 import NIOSSH
 
-/// A minimal SSH client on Apple's swift-nio-ssh: password or ed25519 key, host key
+/// A minimal SSH client on Apple's swift-nio-ssh: password or key (Ed25519, ECDSA P-256/384/521), host key
 /// pinned on first contact, one exec channel with stdin and streamed output.
 /// Used only to install and manage the person's OWN server; never for browsing.
 final class SSHExec {
     enum Auth {
         case password(String)
-        case key(Curve25519.Signing.PrivateKey)
+        case key(NIOSSHPrivateKey)
     }
     enum Failure: LocalizedError {
         case hostKeyChanged(String)
@@ -175,7 +175,7 @@ private final class UserAuth: NIOSSHClientUserAuthenticationDelegate {
             nextChallengePromise.succeed(
                 .init(
                     username: user, serviceName: "",
-                    offer: .privateKey(.init(privateKey: NIOSSHPrivateKey(ed25519Key: key)))))
+                    offer: .privateKey(.init(privateKey: key))))
         }
     }
 }

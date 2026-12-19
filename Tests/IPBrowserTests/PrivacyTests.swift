@@ -23,16 +23,14 @@ final class PrivacyTests: XCTestCase {
         XCTAssertTrue(shared.contains("1.0.0 (22) · Xray 26.11.9"), "version numbers are not addresses")
     }
 
-    func testConsoleChecksTheBundledAndPublishedInstallers() {
+    func testConsoleCanOnlyRunTheBundledInstaller() {
         let script = Data("#!/bin/bash\necho hello\n".utf8)
-        let sum = SHA256.hash(data: script).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: script).map { String(format: "%02x", $0) }.joined()
         let command = Settings.consoleCommand(for: script)
-        let published = Settings.text("console-installer").trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(published.count, 64)
-        XCTAssertTrue(command.contains("ipb_sha=\(sum); ipb_fallback=\(published);"))
-        XCTAssertTrue(command.contains("\"$ipb_status\" != 404"))
-        XCTAssertTrue(command.contains("sha256sum -c - &&"))
-        XCTAssertFalse(command.contains("/main/"), "never a moving branch")
+        let url = "https://raw.githubusercontent.com/viktorvich/ip-browser/installer-\(digest.prefix(12))/Server/install.sh"
+        XCTAssertEqual(
+            command,
+            "curl --proto '=https' -fsSLo ipb.sh \(url) && echo \"\(digest)  ipb.sh\" | sha256sum -c - && $(command -v sudo) bash ipb.sh install")
         XCTAssertFalse(Settings.consoleCommand.isEmpty)
     }
 }

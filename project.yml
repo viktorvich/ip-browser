@@ -9,8 +9,8 @@ packages:
   swift-crypto: { url: https://github.com/apple/swift-crypto.git, exactVersion: "3.15.1" }
 settings:
   base:
-    MARKETING_VERSION: "1.0.2"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0.5"
+    CURRENT_PROJECT_VERSION: "58"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
 targets:
@@ -57,6 +57,13 @@ targets:
       configs:
         Debug:
           ENABLE_TESTABILITY: YES
+        Release:
+          # Xcode writes a dSYM before stripping the debug map from the shipped executable.
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_STYLE: debugging
+          COPY_PHASE_STRIP: NO
+          OTHER_SWIFT_FLAGS: "$(inherited) -file-prefix-map $(SRCROOT)=."
   IPBrowserTests:
     type: bundle.unit-test
     platform: iOS

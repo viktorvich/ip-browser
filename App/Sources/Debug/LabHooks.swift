@@ -1,6 +1,7 @@
 #if DEBUG
 import UIKit
 import WebKit
+import NIOSSH
 import SwiftUI
 
 /// Measurement hooks of Debug builds only (never compiled into a release). Each one runs when the app is
@@ -25,7 +26,9 @@ extension BrowserController {
         self.labProfiles()
         self.labFailover()
         self.labPending()
+        self.labKeyTrial()
         self.labChrome()
+        self.labV2()
         if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-ui"),
             i + 1 < ProcessInfo.processInfo.arguments.count
         {
@@ -33,6 +36,15 @@ extension BrowserController {
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
                 switch screen {
                 case "servers": self.showServers()
+                case "catalog":
+                    self.present(UIHostingController(rootView: NavigationStack { ServersView() }), animated: false)
+                case "picker":
+                    if let p = ProfileStore.shared.active { self.pickServer(for: p.id) }
+                case "pickerask":  // the warning before another server, for the first server the profile does not use
+                    if let p = ProfileStore.shared.active {
+                        self.pickServer(for: p.id, asking: ProfileStore.shared.servers.first { $0.id != p.serverID })
+                    }
+                case "connection": self.showConnection()
                 case "install": self.present(UIHostingController(rootView: InstallView { _ in }), animated: false)
                 case "import": self.present(UIHostingController(rootView: ImportView { _ in }), animated: false)
                 case "settings": self.showSettings()
@@ -64,25 +76,44 @@ extension BrowserController {
                 in: .whitespacesAndNewlines) ?? "") : args[i + 3]
         let host = String(target[0])
         let port = target.count > 1 ? Int(target[1]) ?? 22 : 22
-        Task {
-            do {
-                let started = Date()
-                let p = try await ServerInstaller.install(
-                    host: host, port: port, user: user, password: password, name: "Lab VM"
-                ) { pr in
-                    print("IPB_INSTALL step \(pr.step)/\(pr.total) \(pr.text)")
-                }
-                print(
-                    "IPB_INSTALL ok seconds=\(Int(Date().timeIntervalSince(started))) kinds=\(p.kinds) managed=\(p.management != nil)"
-                )
-                let stored = try ProfileStore.shared.upsert(p)
-                self.switchProfile(to: stored.id)
-                self.pendingSelfTest = true
-            } catch {
-                print(
-                    "IPB_INSTALL failed \((error as? InstallProblem)?.code ?? "-") \(error.localizedDescription.replacingOccurrences(of: "\n", with: " ⏎ "))"
-                )
+        // "device" = this device's own key; "@key:/path" = an SSH private key file (Kit reads it)
+        var login: SSHExec.Auth?
+        if args[i + 3] == "device", let k = try? DeviceKey.key() {
+            login = .key(NIOSSHPrivateKey(ed25519Key: k))
+        } else if args[i + 3].hasPrefix("@key:") {
+            let text = (try? String(contentsOfFile: String(args[i + 3].dropFirst(5)), encoding: .utf8)) ?? ""
+            do { login = .key(try Kit.sshKey(text, passphrase: "").key) } catch {
+                print("IPB_INSTALL key \(error.localizedDescription)")
+                return
             }
+        }
+        // -labrepeat N: the same attempt N times in one run, as a person retrying a wrong password would
+        // (the server's protection against password guessing answers the later ones).
+        let repeats = args.firstIndex(of: "-labrepeat").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil } ?? 1
+        Task {
+            for attempt in 1...max(repeats, 1) {
+                do {
+                    let started = Date()
+                    let p = try await ServerInstaller.install(
+                        host: host, port: port, user: user, password: login == nil ? password : "", login: login,
+                        name: "Lab VM"
+                    ) { pr in
+                        print("IPB_INSTALL step \(pr.step)/\(pr.total) \(pr.text)")
+                    }
+                    print(
+                        "IPB_INSTALL ok attempt=\(attempt) seconds=\(Int(Date().timeIntervalSince(started))) kinds=\(p.kinds) managed=\(p.management != nil)"
+                    )
+                    let stored = try ProfileStore.shared.upsert(p)
+                    self.switchProfile(to: stored.id)
+                    self.pendingSelfTest = true
+                    return
+                } catch {
+                    print(
+                        "IPB_INSTALL failed attempt=\(attempt) \((error as? InstallProblem)?.code ?? "-") \(error.localizedDescription.replacingOccurrences(of: "\n", with: " ⏎ "))"
+                    )
+                }
+            }
+            print("IPB_INSTALL done")
         }
     }
 
@@ -363,6 +394,83 @@ extension BrowserController {
         }
     }
 
+    /// Lab (regression test): «Update» with a new key for the same server tries it first. The saved
+    /// key comes from Documents/lab-key.txt (added if the phone has no server), the new one from
+    /// Documents/lab-next.txt (both files are deleted on reading). Printed as IPB_KEYTRIAL lines: the chip,
+    /// the route, whether the stored profile still holds the saved key, the «did not connect» dialog, then
+    /// a page through the profile. No key material is printed.
+    func labKeyTrial() {
+        guard ProcessInfo.processInfo.arguments.contains("-labkeytrial") else { return }
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        func take(_ name: String) -> String? {
+            let file = docs.appendingPathComponent(name)
+            defer { try? FileManager.default.removeItem(at: file) }
+            return try? String(contentsOf: file, encoding: .utf8)
+        }
+        let saved = take("lab-key.txt")
+        guard let next = take("lab-next.txt"), let candidate = try? AccessKey.decode(next) else {
+            print("IPB_KEYTRIAL needs Documents/lab-next.txt with a key")
+            return
+        }
+        if ProfileStore.shared.profiles.isEmpty, let saved, let base = try? AccessKey.decode(saved),
+            let stored = try? ProfileStore.shared.insertNew(base)
+        {
+            use(stored.id)
+        }
+        let started = Date()
+        func seconds() -> String { String(format: "%.0f", Date().timeIntervalSince(started)) }
+        func state() -> String {
+            if case .verified(let ip) = TunnelController.shared.state { return "verified \(ip)" }
+            return "\(TunnelController.shared.state)"
+        }
+        func whenVerified(_ left: Int, _ then: @escaping () -> Void) {
+            if ready { return then() }
+            guard left > 0 else { return print("IPB_KEYTRIAL t=\(seconds()) not verified: \(state())") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { whenVerified(left - 1, then) }
+        }
+        whenVerified(60) { [weak self] in
+            guard let self, let profile = ProfileStore.shared.active,
+                ProfileStore.shared.existing(for: candidate)?.id == profile.id
+            else { return print("IPB_KEYTRIAL the new key is not for the active server") }
+            let before = profile.links
+            print("IPB_KEYTRIAL t=\(seconds()) saved key: \(state()) · \(TunnelController.shared.verificationTitle)")
+            let shown = TunnelController.shared.onKeyTrialFailed
+            TunnelController.shared.onKeyTrialFailed = { tried, id in
+                print("IPB_KEYTRIAL t=\(seconds()) dialog «\(L("key.trial.failed.title"))»")
+                shown?(tried, id)
+            }
+            TunnelController.shared.tryKey(candidate, for: profile.id)
+            self.use(profile.id)
+            var last = ""
+            func watch(_ left: Int) {
+                let links = ProfileStore.shared.profiles.first { $0.id == profile.id }?.links
+                let line = "\(TunnelController.shared.verificationTitle) · \(state()) · stored=\(links == before ? "saved key" : "new key")"
+                if line != last {
+                    print("IPB_KEYTRIAL t=\(seconds()) \(line)")
+                    last = line
+                }
+                guard left > 0 else { return page() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { watch(left - 1) }
+            }
+            func page() {
+                let url = URL(string: "https://example.com/?ipb=" + UUID().uuidString.prefix(8))!
+                let asked = Date()
+                self.navigate(url)
+                func loaded(_ left: Int) {
+                    if self.webView?.url == url, self.webView?.isLoading == false, self.webView?.title?.isEmpty == false {
+                        print("IPB_KEYTRIAL t=\(seconds()) page «\(self.webView?.title ?? "")» in \(String(format: "%.1f", Date().timeIntervalSince(asked))) s")
+                    } else if left == 0 {
+                        print("IPB_KEYTRIAL t=\(seconds()) page not loaded: \(state())")
+                    } else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { loaded(left - 1) }
+                    }
+                }
+                loaded(40)
+            }
+            watch(70)
+        }
+    }
+
     /// Lab: once verified, try every masked kind on its own and print where each exits.
     func labProbeKinds() {
         guard ProcessInfo.processInfo.arguments.contains("-probekinds") else { return }
@@ -505,6 +613,93 @@ extension BrowserController {
                     )
                 }
             }
+        }
+    }
+
+    /// Lab (1.0.5). `-labdevicekey`: this device's public key line. `-labdirect`: switch to «Напрямую».
+    /// `-labsub @/path [n]`: add the subscription whose link is in the file (never on a command line) through the
+    /// active profile's proven door, print its servers' names and doors, and with n make a profile on its n-th
+    /// server and switch to it. `-labassign <server name>`: change the active profile's server, as the picker does.
+    /// `-labseen`: what the location services say about the verified exit. `-labuse <profile>`: switch to it.
+    /// Printed as IPB_V2 lines.
+    func labV2() {
+        let args = ProcessInfo.processInfo.arguments
+        let store = ProfileStore.shared
+        if args.contains("-labdevicekey") { print("IPB_V2 devicekey \((try? DeviceKey.publicLine()) ?? "error")") }
+        if let i = args.firstIndex(of: "-labuse"), i + 1 < args.count,
+            let p = store.profiles.first(where: { $0.title == args[i + 1] })
+        {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { ProfileStore.requestSwitch(to: p.id) }
+        }
+        if args.contains("-labdirect"), let d = store.directProfile {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                ProfileStore.requestSwitch(to: d.id)
+                print("IPB_V2 direct switched profiles=\(store.profiles.count)")
+                self.pendingSelfTest = true
+            }
+        }
+        func whenProven(_ waited: Int = 0, _ then: @escaping () -> Void) {
+            if TunnelController.shared.provenDoor != nil { then(); return }
+            guard waited < 90 else { print("IPB_V2 no proven door after 90 s"); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { whenProven(waited + 1, then) }
+        }
+        if let i = args.firstIndex(of: "-labsub"), i + 1 < args.count, args[i + 1].hasPrefix("@") {
+            let file = String(args[i + 1].dropFirst())
+            let pick = i + 2 < args.count ? Int(args[i + 2]) : nil
+            whenProven {
+                Task { @MainActor in
+                    let text = (try? String(contentsOfFile: file, encoding: .utf8)) ?? ""
+                    guard let url = Subscriptions.link(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                        print("IPB_V2 sub: no link in the file")
+                        return
+                    }
+                    let started = Date()
+                    do {
+                        let source = try await Subscriptions.refresh(nil, url: url)
+                        let servers = store.servers(of: source.id)
+                        print("IPB_V2 sub ok seconds=\(Int(Date().timeIntervalSince(started))) title=\(source.name) hours=\(source.hours) servers=\(servers.count)")
+                        for (n, s) in servers.enumerated() {
+                            print("IPB_V2 sub server \(n) \(s.name) doors=\(s.doorNames.joined(separator: ","))")
+                        }
+                        if let pick, pick < servers.count {
+                            let p = try store.newProfile(named: servers[pick].name, server: servers[pick].id)
+                            ProfileStore.requestSwitch(to: p.id)
+                            print("IPB_V2 sub profile \(p.title) on \(servers[pick].name)")
+                            self.pendingSelfTest = true
+                        }
+                    } catch {
+                        print("IPB_V2 sub failed \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+        if let i = args.firstIndex(of: "-labassign"), i + 1 < args.count {
+            let name = args[i + 1]
+            whenProven {
+                guard let p = store.active, let s = store.servers.first(where: { $0.name == name }) else {
+                    print("IPB_V2 assign: no server \(name)")
+                    return
+                }
+                do {
+                    let moved = try store.assign(p.id, server: s.id)
+                    ProfileStore.requestSwitch(to: p.id)
+                    print("IPB_V2 assign profile=\(moved.title) server=\(s.name) store-kept=\(moved.dataStoreID == p.dataStoreID)")
+                    self.pendingSelfTest = true
+                } catch {
+                    print("IPB_V2 assign failed \(error.localizedDescription)")
+                }
+            }
+        }
+        if args.contains("-labseen") {
+            func seen(_ waited: Int) {
+                if case .verified(let ip) = TunnelController.shared.state, let l = Region.shared.located(ip) {
+                    print("IPB_V2 seen ip=\(ip) country=\(l.country) votes=\(l.votes)/\(l.total) zone=\(l.zone) google=\(l.google ?? "-")")
+                    return
+                }
+                guard waited < 120 else { print("IPB_V2 seen: nothing after 120 s"); return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { seen(waited + 1) }
+            }
+            seen(0)
         }
     }
 }

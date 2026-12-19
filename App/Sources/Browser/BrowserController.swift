@@ -110,8 +110,12 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
     }
     var startVisible: Bool { !startHost.view.isHidden }
 
+    /// The browser on screen (Settings hand it a server they added).
+    static weak var current: BrowserController?
+
     override func viewDidLoad() {
         super.viewDidLoad()
+        Self.current = self
         buildInterface()
         setupChromeObservers()
         NotificationCenter.default.addObserver(
@@ -119,6 +123,7 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         ) { [weak self] _ in self?.presentCompletedDownload() }
         wireStartPage()
         TunnelController.shared.onChange.append { [weak self] state in self?.render(state) }
+        TunnelController.shared.onKeyTrialFailed = { [weak self] tried, id in self?.keyTrialFailed(tried, for: id) }
         let center = NotificationCenter.default
         center.addObserver(forName: Region.changed, object: nil, queue: .main) { [weak self] _ in self?.applyRegion() }
         center.addObserver(forName: ProfileStore.switchRequest, object: nil, queue: .main) { [weak self] n in
@@ -226,6 +231,7 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         startModel.haveKey = { [weak self] in self?.presentImport() }
         startModel.servers = { [weak self] in self?.showServers() }
         startModel.acceptExit = { ip in TunnelController.shared.acceptExit(ip) }
+        startModel.direct = { if let d = ProfileStore.shared.directProfile { ProfileStore.requestSwitch(to: d.id) } }
         startModel.retry = { TunnelController.shared.retryConnection() }
     }
 
@@ -258,6 +264,14 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             symbol = "checkmark.shield.fill"
             color = .systemGreen
             bannerText = nil
+            Subscriptions.refreshDue()
+        case .direct:
+            applyRegion()
+            startModel.status = .direct
+            symbol = "network"
+            color = .systemBlue
+            bannerText = nil
+            Subscriptions.refreshDue()
         case .mismatch(let expected, let seen):
             startModel.status = .mismatch(expected: expected, seen: seen)
             symbol = "xmark.shield.fill"
@@ -308,8 +322,9 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
                 a.addAction(UIAlertAction(title: L("cancel"), style: .cancel))
                 a.addAction(
                     UIAlertAction(title: L("key.update"), style: .default) { [weak self] _ in
-                        guard let stored = try? ProfileStore.shared.upsert(profile, updating: old.id) else { return }
-                        self?.use(stored.id)
+                        // Tried first: the saved key stays until the new one reaches its exit.
+                        TunnelController.shared.tryKey(profile, for: old.id)
+                        self?.use(old.id)
                     })
                 a.addAction(
                     UIAlertAction(title: L("key.addAsNew"), style: .default) { [weak self] _ in
@@ -538,7 +553,9 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             return
         }
         guard let w = webView else { return }
-        if let failed = restoring[ObjectIdentifier(w)] {
+        if w.url?.host == "selftest.ipbrowser.invalid" {
+            openSelfTest()
+        } else if let failed = restoring[ObjectIdentifier(w)] {
             navigate(failed)
         } else {
             performNavigation(in: w) { w.reload() }
@@ -554,19 +571,27 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
 
     func openSelfTest(report: Bool = false) {
         TunnelController.shared.check(reason: "selftest")
-        guard ready, let w = webView, let file = Bundle.main.url(forResource: "selftest", withExtension: "html"),
+        guard ready else {
+            showStart()
+            return
+        }
+        guard let w = webView, let file = Bundle.main.url(forResource: "selftest", withExtension: "html"),
             let html = try? String(contentsOf: file, encoding: .utf8)
         else { return }
         showWeb()
         // A local document with an https origin: the probes run without any site.
         // The page cannot see the iOS version (WebKit freezes it in the user agent).
+        let zone = appliedZone?.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        let phone = TimeZone.current.identifier.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
         let facts =
             "#ios=\(Shield.iosVersion)&strict=\(strict ? 1 : 0)&wtProxySafe=\(ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 ? 1 : 0)"
             + "&dnsGuard=\(rules != nil ? 1 : 0)"
-            + "&zone=\(appliedZone ?? "")&phone=\(TimeZone.current.identifier)"
+            + "&zone=\(zone)&phone=\(phone)"
+            + "&clockMode=\(Region.shared.followsServer ? "server" : "phone")"
             + "&profile=\(session.map { String($0.profile.uuidString.prefix(8)) } ?? "")"
-            + "&pname=\((ProfileStore.shared.active?.title ?? "").addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")"
             + "&exit=\(ProfileStore.shared.active?.exitIPv4 ?? "")"
+            // «Напрямую» has no server: the page tells the phone's own address and clock instead of comparing them.
+            + "&direct=\(ProfileStore.shared.active?.isDirect == true ? 1 : 0)"
             + "&lang=\(Bundle.main.preferredLocalizations.first?.hasPrefix("ru") == true ? "ru" : "en")"
         performNavigation(in: w) { w.loadHTMLString(html, baseURL: URL(string: "https://selftest.ipbrowser.invalid/" + facts)!) }
         address.text = L("selftest")
@@ -713,8 +738,19 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         var message: String
         switch tunnel.state {
         case .verified(let ip):
-            message = String(format: L("connection.exit"), ip) + "\n" + (ProfileStore.shared.active?.title ?? "")
+            let p = ProfileStore.shared.active
+            message = String(format: L("connection.exit"), ip) + "\n" + (p?.title ?? "")
+            if let name = p?.serverName, name != p?.title { message += " · " + name }
+            if let l = Region.shared.located(ip), let country = Region.country(l.country) {
+                message += "\n" + String(format: L("connection.country"), (Region.flag(l.country) ?? "") + " " + country,
+                                         l.votes, l.total)
+                if let g = l.google, let gc = Region.country(g) {
+                    message += "\n" + String(format: L("settings.seen.google"), (Region.flag(g) ?? "") + " " + gc)
+                }
+            }
             if let zone = Region.shared.zone(for: ip) { message += "\n" + Region.describe(zone) }
+        case .direct:
+            message = L("connection.direct")
         case .noProfile: message = L("chip.noServer")
         case .failed(let text): message = text
         case .mismatch(let expected, let seen): message = String(format: L("mismatch.detail"), seen, expected)
@@ -735,14 +771,30 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
         }
         let alert = UIAlertController(title: L("connection.title"), message: message, preferredStyle: .alert)
         switch tunnel.state {
-        case .verified, .noProfile, .mismatch: break
+        case .verified, .noProfile, .mismatch, .direct: break
         default:
             alert.addAction(
                 UIAlertAction(title: L("retry"), style: .default) { _ in tunnel.retryConnection() })
         }
-        alert.addAction(UIAlertAction(title: L("servers"), style: .default) { [weak self] _ in self?.showServers() })
+        alert.addAction(UIAlertAction(title: L("profiles"), style: .default) { [weak self] _ in self?.showServers() })
         alert.addAction(UIAlertAction(title: L("close"), style: .cancel))
         present(alert, animated: true)
+    }
+
+    /// The new key did not reach its exit: the profile went on with its saved access.
+    private func keyTrialFailed(_ tried: ServerProfile, for id: UUID) {
+        guard let old = ProfileStore.shared.profiles.first(where: { $0.id == id }) else { return }
+        let a = UIAlertController(
+            title: L("key.trial.failed.title"),
+            message: String(format: L("key.trial.failed.detail"), Int(TunnelController.keyTrialPatience), old.title),
+            preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: L("cancel"), style: .cancel))
+        a.addAction(
+            UIAlertAction(title: L("key.replaceAnyway"), style: .destructive) { [weak self] _ in
+                guard let stored = try? ProfileStore.shared.upsert(tried, updating: id) else { return }
+                self?.use(stored.id)
+            })
+        (presentedViewController ?? self).present(a, animated: true)
     }
 
     func offerKey(_ text: String) {
@@ -759,8 +811,9 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
             if let old {
                 a.addAction(
                     UIAlertAction(title: L("key.update"), style: .default) { [weak self] _ in
-                        guard let stored = try? ProfileStore.shared.upsert(profile, updating: old.id) else { return }
-                        self?.use(stored.id)
+                        // Tried first: the saved key stays until the new one reaches its exit.
+                        TunnelController.shared.tryKey(profile, for: old.id)
+                        self?.use(old.id)
                     })
                 a.addAction(
                     UIAlertAction(title: L("key.addAsNew"), style: .default) { [weak self] _ in
@@ -786,7 +839,7 @@ final class BrowserController: UIViewController, UITextFieldDelegate {
     @objc func showServers() {
         let host = UIHostingController(
             rootView: NavigationStack {
-                ServersView(onDone: { [weak self] in
+                ProfilesView(onDone: { [weak self] in
                     self?.updateChromeMetadata()
                     self?.dismiss(animated: true)
                 })

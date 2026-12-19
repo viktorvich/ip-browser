@@ -11,13 +11,16 @@ struct KindWitness: Equatable {
     /// IPv4 observations reported by independent witnesses through this door.
     let witnesses: [String]
     let reachedWitness: Bool
+    /// The server address this door dials (from its link; nil when unknown).
+    let host: String?
 
     init(
         kind: String, port: Int, ip: String?, seconds: TimeInterval,
-        witnesses: [String]? = nil, reachedWitness: Bool = false
+        witnesses: [String]? = nil, reachedWitness: Bool = false, host: String? = nil
     ) {
         self.kind = kind
         self.port = port
+        self.host = host
         self.ip = ip
         self.seconds = seconds
         self.witnesses = witnesses ?? (ip.map { [$0] } ?? [])
@@ -50,8 +53,9 @@ struct WitnessRound {
     }
 }
 
-/// The decision over one round of witnesses (unit-tested): websites open only when every kind
-/// that answered left from one address (confirmed by agreeing witnesses) and it is the profile's.
+/// The decision over one round of witnesses (unit-tested): websites open only when every door of the server
+/// that answered left from one address (confirmed by agreeing witnesses) and it is the profile's; a door that
+/// dials another server and sees that server's own address is left out and carries nothing.
 enum ExitVerdict: Equatable {
     /// None of the services returned a response through any door.
     case silent
@@ -67,6 +71,22 @@ enum ExitVerdict: Equatable {
 
     static func decide(_ results: [KindWitness], expected: String?) -> ExitVerdict {
         let observed = results.filter { !$0.witnesses.isEmpty }
+        // One profile, one exit. A key may list another server's door beside its own («Example profile»: primary host's HOP
+        // and XHTTP, and the second host's HOP as a «reserve», 18.12.2026). With the exit accepted, such a door is left out
+        // and the server opens through the doors that showed its exit: it dials another address, and every witness
+        // through it sees exactly that address, so it is plainly another server. A door of the same server leaving
+        // from another address (split egress) still closes everything, as does any door whose witnesses disagree.
+        if let expected {
+            let own = results.filter { $0.ip == expected && Set($0.witnesses) == [expected] }
+            let ownHosts = Set(own.compactMap(\.host))
+            let rest = observed.filter { !own.contains($0) }
+            if !own.isEmpty, rest.allSatisfy({ door in
+                Set(door.witnesses) == [expected] || (door.host.map { Set(door.witnesses) == [$0] && $0 != expected
+                    && !ownHosts.contains($0) } ?? false)
+            }) {
+                return .open(exit: expected, doors: own.sorted { $0.seconds < $1.seconds })
+            }
+        }
         if Set(observed.flatMap(\.witnesses)).count > 1 {
             let detail = observed.map { result in
                 let ips = Set(result.witnesses).sorted().joined(separator: " / ")
@@ -99,6 +119,9 @@ final class TunnelController {
         case noReply(kinds: [String], websiteResponded: Bool)
         case noAgreement
         case localGateway
+        /// The exit is proven, but not the clock pages should get: the location services did not agree on the
+        /// country («FI 1 · GB 1 · US 1») or too few answered («2/7»).
+        case zoneUnknown(String)
     }
 
     enum State: Equatable {
@@ -108,6 +131,8 @@ final class TunnelController {
         case reconnecting(VerificationIssue? = nil)
         case mismatch(expected: String, seen: String)
         case failed(String)
+        /// «Напрямую»: no server, no exit to prove; sites see the device's own address.
+        case direct
     }
 
     static let shared = TunnelController()
@@ -123,7 +148,6 @@ final class TunnelController {
 
     /// Both the stable listener and the current core's admission are required for a new page.
     private var admittedExit: String?
-    private var confirmedDoors: [Int: KindWitness] = [:]
     var isOpen: Bool { gatewayReady && admittedExit != nil }
     /// The profile the tunnel runs for now: only its pages may pass the gate.
     private(set) var profileID: UUID?
@@ -148,16 +172,37 @@ final class TunnelController {
     private(set) var offline = false { didSet { if offline != oldValue { notify() } } }
     private var periodicCheck: DispatchWorkItem?
     private var previousProof = ""
+    /// Doors of the running server that lead to another address, as last told in the log.
+    private var previousForeign: String?
     private var troubleCheck: DispatchWorkItem?
     private var lastTroubleCheck: TimeInterval = -.infinity
+    private var unprovenSince: TimeInterval?
+    private static let firstPatience: TimeInterval = 20
+    private var unprovenPatience = TunnelController.firstPatience
+    private var recovery = TransportRecovery()
+    private var lastProofWasPartial = false
+    /// A new key for a stored profile is tried before it replaces the saved one (regression test):
+    /// it becomes the profile's key once its exit is verified; after 40 s with a network and no proof the
+    /// saved key goes on and the person is asked.
+    private struct KeyTrial {
+        let profileID: UUID
+        let candidate: ServerProfile
+        var since: TimeInterval?
+    }
+    private var trial: KeyTrial?
+    static let keyTrialPatience: TimeInterval = 40
+    /// The tried key did not verify: the key and the stored profile's id, for «replace anyway».
+    var onKeyTrialFailed: ((ServerProfile, UUID) -> Void)?
 
     var verificationTitle: String {
         if offline { return L("chip.offline") }
+        if trial != nil, !isOpen { return L("chip.tryingKey") }
         if case .reconnecting(let issue?) = state {
             switch issue {
             case .localGateway: return L("chip.gatewayRecovering")
             case .noReply(_, false): return L("chip.noResponse")
             case .noReply, .noAgreement: return L("chip.exitCheckUnavailable")
+            case .zoneUnknown: return L("chip.zoneUnknown")
             }
         }
         return L(isOpen ? "chip.recheckingExit" : "chip.reconnecting")
@@ -169,6 +214,8 @@ final class TunnelController {
         switch issue {
         case .localGateway:
             return L("diag.localGateway")
+        case .zoneUnknown(let said):
+            return String(format: L("diag.zoneUnknown"), said)
         case .noAgreement:
             cause = L("diag.insufficientWitnesses")
         case .noReply(let kinds, let websiteResponded):
@@ -192,7 +239,6 @@ final class TunnelController {
 
     private func revokeAdmission() {
         setAdmission(nil)
-        confirmedDoors.removeAll()
         gate.setVerified([])
     }
 
@@ -254,23 +300,29 @@ final class TunnelController {
             [weak self] _ in
             guard let self else { return }
             self.backgroundedAt = Date()
+            self.recovery.interruptObservation()
             self.gate.setForeground(false)
         }
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) {
             [weak self] _ in
-            guard let self, self.backgroundedAt != nil else { return }
+            guard let self, let since = self.backgroundedAt else { return }
             self.gatewayReady = false
+            let elapsed = Date().timeIntervalSince(since)
+            if elapsed > 25 {
+                self.log("back after \(Int(elapsed)) s: exit will be rechecked")
+                self.scheduleCoreRestart()
+            }
             self.gate.setForeground(true)
         }
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) {
             [weak self] _ in
-            guard let self, let since = self.backgroundedAt else { return }
+            guard let self, self.backgroundedAt != nil else { return }
             self.backgroundedAt = nil
-            if Date().timeIntervalSince(since) > 25 {
-                self.log("back after \(Int(Date().timeIntervalSince(since))) s: exit will be rechecked")
-                self.needsRestart = true
+            if self.needsRestart {
+                self.scheduleCoreRestart()
+            } else {
+                self.check(reason: "resume")
             }
-            if self.needsRestart { self.scheduleCoreRestart() }
         }
     }
 
@@ -281,6 +333,10 @@ final class TunnelController {
         defer { lastPath = signature }
         guard lastPath != signature else { return }
         log("network: " + ConnectionLog.describe(path))
+        if offline { trial?.since = nil }  // a new key gets its 40 s only with a network
+        // Which kinds worked is a fact of one network: on a new one, a kind it never carried (HOP where
+        // UDP is cut) must not cost a rebuild that drops what works there (regression test).
+        recovery = TransportRecovery()
         if lastPath != nil { scheduleCoreRestart() }
     }
 
@@ -288,10 +344,13 @@ final class TunnelController {
     private func scheduleCoreRestart() {
         guard profileID != nil else { return }
         needsRestart = true
+        if admittedExit != nil {
+            revokeAdmission()
+            if routeState == .reconnecting() { notify() } else { routeState = .reconnecting() }
+        }
         restartTask?.cancel()
         restartTask = nil
         guard backgroundedAt == nil, !offline else { return }
-        if admittedExit != nil { routeState = .reconnecting() }
         let task = DispatchWorkItem { [weak self] in
             guard let self, self.backgroundedAt == nil, !self.offline else { return }
             self.log("network/resume settled: fresh core")
@@ -311,16 +370,41 @@ final class TunnelController {
         restartTask?.cancel()
         restartTask = nil
         needsRestart = false
-        confirmedDoors.removeAll()
         retryDelay = 1
         previousProof = ""
+        previousForeign = nil
         lastTroubleCheck = -.infinity
+        unprovenSince = nil
+        recovery.interruptObservation()
     }
 
     /// Start (or switch to) a profile. Existing website connections are closed: a connection
     /// must never continue on another server's exit.
+    /// Try `candidate` as the key of the stored profile `id`: its next start runs the candidate.
+    func tryKey(_ candidate: ServerProfile, for id: UUID) {
+        trial = KeyTrial(profileID: id, candidate: candidate, since: nil)
+    }
+
+    /// The links a profile's core runs: a key on trial, else the stored one.
+    private func links(of profile: ServerProfile) -> [String] {
+        if let trial, trial.profileID == profile.id { return trial.candidate.links }
+        return profile.links
+    }
+
+    private func rejectTrial(_ reason: String) {
+        guard let tried = trial else { return }
+        trial = nil
+        log("new key: \(reason) — the saved access goes on")
+        DispatchQueue.main.async { [weak self] in self?.onKeyTrialFailed?(tried.candidate, tried.profileID) }
+        restartCore(keepingPages: true)
+    }
+
     func activate(_ profile: ServerProfile?) {
+        if trial?.profileID != profile?.id { trial = nil }
         cancelScheduledChecks()
+        unprovenPatience = Self.firstPatience
+        recovery = TransportRecovery()
+        lastProofWasPartial = false
         generation += 1
         verifyRound += 1
         let gen = generation
@@ -335,9 +419,14 @@ final class TunnelController {
             log("no server")
             return
         }
-        log("server «\(profile.title)»: start (\(profile.kinds))")
+        if profile.isDirect {
+            log("«\(profile.title)»: the device's own way")
+            startDirect(gen: gen)
+            return
+        }
+        log("server «\(profile.title)»: start (\(profile.kinds))" + (trial != nil ? ", new key on trial" : ""))
         routeState = .starting
-        XrayEngine.start(links: profile.links) { [weak self] result in
+        XrayEngine.start(links: links(of: profile)) { [weak self] result in
             guard let self, gen == self.generation else { return }
             switch result {
             case .success(let running):
@@ -351,9 +440,52 @@ final class TunnelController {
         }
     }
 
+    /// «Напрямую»: the core's one door goes the device's own way; there is no exit to prove, the clock is the
+    /// phone's. A core that does not start is asked again, as any other.
+    private func startDirect(gen: Int) {
+        routeState = .starting
+        XrayEngine.start(links: []) { [weak self] result in
+            guard let self, gen == self.generation else { return }
+            switch result {
+            case .success(let running):
+                self.activeCore = running
+                self.gate.setUpstream(running)
+                self.gate.setVerified(running.doors.map { (port: $0.port, seconds: 0) })
+                self.setAdmission(Self.directExit)
+                self.retryDelay = 1
+                self.routeState = .direct
+            case .failure(let error):
+                self.log("core did not start: \(error.localizedDescription)")
+                self.routeState = .failed(error.localizedDescription)
+                let delay = self.retryDelay
+                self.retryDelay = min(self.retryDelay * 2, 15)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, gen == self.generation, self.activeCore == nil else { return }
+                    self.startDirect(gen: gen)
+                }
+            }
+        }
+    }
+    /// The admission mark of «Напрямую» (no exit address).
+    static let directExit = ""
+    var isDirect: Bool { routeState == .direct }
+
+    /// A door of the running core a request can go through now (the proven exit, or «Напрямую»'s own way), with
+    /// the core's credentials: a subscription is fetched there.
+    var provenDoor: (door: XrayEngine.Door, user: String, password: String)? {
+        guard admittedExit != nil, let core = activeCore, let port = gate.verifiedPorts().first,
+            let door = core.doors.first(where: { $0.port == port })
+        else { return nil }
+        return (door, core.user, core.password)
+    }
+
+    /// The door a subscription may take without asking: a server's proven exit, never «Напрямую»'s own way (its
+    /// owner would see this iPhone's address; regression test).
+    var serverDoor: (door: XrayEngine.Door, user: String, password: String)? { isDirect ? nil : provenDoor }
+
     /// Verify the exit again, showing «reconnecting» meanwhile (a resume, a manual retry).
     func check(reason: String) {
-        guard ProfileStore.shared.active != nil, let core = activeCore else { return }
+        guard ProfileStore.shared.active != nil, let core = activeCore, routeState != .direct else { return }
         switch routeState {
         case .verified: routeState = .reconnecting()
         case .mismatch, .noProfile: return
@@ -364,7 +496,7 @@ final class TunnelController {
 
     /// Page failures coalesce into one proof round. Committed stalls use their own short check.
     func recheckSoon() {
-        guard admittedExit != nil, let core = activeCore, troubleCheck == nil else { return }
+        guard admittedExit != nil, routeState != .direct, let core = activeCore, troubleCheck == nil else { return }
         let gen = generation
         let delay = max(0, lastTroubleCheck + 15 - ProcessInfo.processInfo.systemUptime)
         let task = DispatchWorkItem { [weak self] in
@@ -402,12 +534,16 @@ final class TunnelController {
         setAdmission(nil)
         routeState = .starting
         gate.setUpstream(nil)
+        if profile.isDirect {
+            startDirect(gen: gen)
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self, gen == self.generation, self.activeCore == nil else { return }
             self.log("core did not restart within 10 s")
             self.routeState = .failed(L("core.stuck"))
         }
-        XrayEngine.start(links: profile.links) { [weak self] result in
+        XrayEngine.start(links: links(of: profile)) { [weak self] result in
             guard let self, gen == self.generation else { return }
             switch result {
             case .success(let running):
@@ -422,6 +558,7 @@ final class TunnelController {
     }
 
     private func verify(gen: Int, core: XrayEngine.Running, missingDoorDelay: TimeInterval = 30) {
+        guard !needsRestart, profile?.isDirect != true else { return }
         // One round at a time. A queued request runs against the core current when this round finishes.
         guard !checking else {
             verifyAgain = true
@@ -435,12 +572,14 @@ final class TunnelController {
         verifyRound += 1
         let round = verifyRound
         let started = ProcessInfo.processInfo.systemUptime
-        RouteProbes.verify(core, expected: profile?.exitIPv4 ?? admittedExit, settleEarly: true) { [weak self] results in
+        if trial != nil, trial?.since == nil, !offline, backgroundedAt == nil { trial?.since = started }
+        RouteProbes.verify(core, expected: profile?.exitIPv4 ?? admittedExit,
+                           settleEarly: !lastProofWasPartial, carrying: Set(gate.verifiedPorts())) { [weak self] results in
             guard let self else { return }
             self.checking = false
             let again = self.verifyAgain
             self.verifyAgain = false
-            if gen == self.generation, round == self.verifyRound, self.activeCore?.id == core.id,
+            if !self.needsRestart, gen == self.generation, round == self.verifyRound, self.activeCore?.id == core.id,
                 let profile = self.profile
             {
                 self.applyProof(results, profile: profile, gen: gen, core: core, since: started, delay: missingDoorDelay)
@@ -461,22 +600,52 @@ final class TunnelController {
         case .silent, .unconfirmed:
             let reached = verdict == .unconfirmed
             let outcome = reached ? "insufficient agreement" : "no witness responded"
-            let elapsed = Int(ProcessInfo.processInfo.systemUptime - started)
-            // Missing evidence neither grants admission nor revokes a verified current route.
-            log("exit check: \(outcome) (\(elapsed) s), route \(admittedExit != nil ? "kept" : "waiting")")
-            let recent = max(started - 2, ProcessInfo.processInfo.systemUptime - 4)
+            let now = ProcessInfo.processInfo.systemUptime
+            // No witness agreed, yet a site's bytes kept arriving through doors of this same core while they
+            // were asked (a slow link full of a download): those doors work and stay; the round is repeated
+            // once pages are quiet (regression test). Differing or foreign exits close everything.
+            if admittedExit != nil, case .verified = routeState {
+                let carrying = gate.carryingDoors(since: started)
+                if !carrying.isEmpty {
+                    gate.keepVerified(Set(carrying))
+                    log("exit check: \(outcome) while websites kept answering through \(carrying.count) door(s) — they stay, checked again when pages are quiet")
+                    whenQuiet(gen: gen, core: core, until: now + 60, delay: delay)
+                    return
+                }
+            }
+            recovery.repairCouldNotBeChecked()
+            let since = unprovenSince ?? started
+            unprovenSince = since
+            let recent = max(started - 2, now - 4)
             let issue: VerificationIssue = reached
                 ? .noAgreement : .noReply(kinds: results.map(\.kind), websiteResponded: gate.heardWebsite(since: recent))
+            revokeAdmission()
+            if let tried = trial?.since, now - tried >= Self.keyTrialPatience, backgroundedAt == nil, !offline {
+                rejectTrial("no verified exit in \(Int(now - tried)) s")
+                return
+            }
+            if now - since >= unprovenPatience, backgroundedAt == nil, !offline {
+                log("exit check: \(outcome), unproven for \(Int(now - since)) s — websites wait, fresh core")
+                unprovenPatience = min(unprovenPatience * 2, 120)
+                restartCore(keepingPages: true)
+                return
+            }
+            log("exit check: \(outcome) (\(Int(now - started)) s), route waiting")
+            if routeState == .reconnecting(issue) { notify() }
             routeState = .reconnecting(issue)
             scheduleRetry(gen: gen, core: core)
         case .kindsDiffer(let list):
+            recovery.repairCouldNotBeChecked()
             revokeAdmission()
             log("exit check: split egress / differing addresses (\(list)) — websites closed")
+            if trial != nil { return rejectTrial("its kinds leave from different addresses") }
             routeState = .failed(String(format: L("exit.kindsDiffer"), list))
             scheduleRetry(gen: gen, core: core)
         case .mismatch(let kind, let expected, let seen):
+            recovery.repairCouldNotBeChecked()
             revokeAdmission()
             log("exit check: \(kind) leaves from \(seen), the profile's address is \(expected) — websites closed")
+            if trial != nil { return rejectTrial("it leaves from \(seen), not \(expected)") }
             routeState = .mismatch(expected: expected, seen: seen)
         case .open(let exit, let doors):
             confirmExit(exit, doors: doors, results: results, profile: profile, gen: gen, core: core,
@@ -488,8 +657,33 @@ final class TunnelController {
         _ exit: String, doors: [KindWitness], results: [KindWitness], profile: ServerProfile,
         gen: Int, core: XrayEngine.Running, since started: TimeInterval, delay: TimeInterval
     ) {
-        for door in doors { confirmedDoors[door.port] = door }
-        var verifiedDoors = confirmedDoors.values.sorted { $0.seconds < $1.seconds }
+        unprovenSince = nil
+        unprovenPatience = Self.firstPatience
+        if let tried = trial, tried.profileID == profile.id {
+            // The new key reached its exit: now it replaces the saved access.
+            var promoted = tried.candidate
+            if promoted.exitIPv4 == nil { promoted.exitIPv4 = profile.exitIPv4 ?? exit }
+            do {
+                try ProfileStore.shared.upsert(promoted, updating: profile.id)
+                trial = nil
+                log("new key: exit \(exit) verified — it replaces the saved access")
+            } catch {
+                log("the new key was not saved: \(error.localizedDescription)")
+            }
+        } else if profile.exitIPv4 == nil {
+            var pinned = profile
+            pinned.exitIPv4 = exit
+            do {
+                try ProfileStore.shared.upsert(pinned, updating: profile.id)
+            } catch {
+                revokeAdmission()
+                log("the exit address was not saved: \(error.localizedDescription)")
+                routeState = .failed(error.localizedDescription)
+                scheduleRetry(gen: gen, core: core)
+                return
+            }
+        }
+        var verifiedDoors = doors
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if let i = args.firstIndex(of: "-preferkind"), i + 1 < args.count {
@@ -497,6 +691,13 @@ final class TunnelController {
                 + verifiedDoors.filter { !$0.kind.contains(args[i + 1]) }
         }
         #endif
+        let foreign = results.filter { door in !door.witnesses.isEmpty && !door.witnesses.contains(exit) }
+        let foreignNote = foreign.map { "\($0.kind) → \($0.host ?? "?") (\($0.witnesses.first ?? "?"))" }
+            .joined(separator: ", ")
+        if !foreign.isEmpty, foreignNote != previousForeign {
+            log("exit check: \(foreignNote) — another server, not \(exit): that door carries no page")
+        }
+        previousForeign = foreign.isEmpty ? nil : foreignNote
         let observedAt = Dictionary(uniqueKeysWithValues: doors.map { ($0.port, started + $0.seconds) })
         gate.setVerified(verifiedDoors.map { (port: $0.port, seconds: $0.seconds) }, observedAt: observedAt)
         let proof = Self.summary(results)
@@ -507,22 +708,60 @@ final class TunnelController {
         }
         previousProof = proof
         retryDelay = 1
-        if profile.exitIPv4 == nil {
-            var pinned = profile
-            pinned.exitIPv4 = exit
-            try? ProfileStore.shared.upsert(pinned, updating: profile.id)
+        lastProofWasPartial = doors.count != core.doors.count
+        var repairCheck: TimeInterval?
+        var repairWhenQuiet = false
+        if backgroundedAt == nil, !offline {
+            switch recovery.observe(proven: Set(doors.map(\.kind)), now: ProcessInfo.processInfo.systemUptime) {
+            case .regular:
+                break
+            case .recheck(let after):
+                repairCheck = after
+            case .restart(let kinds) where gate.pagesBusy():
+                // A fresh core ends every connection: it waits while pages exchange bytes through the door
+                // that works (regression test).
+                log("exit check: \(kinds.joined(separator: " + ")) still missing — fresh core once pages are quiet")
+                repairWhenQuiet = true
+            case .restart(let kinds):
+                recovery.repair()
+                log("exit check: \(kinds.joined(separator: " + ")) still missing — fresh core")
+                restartCore(keepingPages: true)
+                return
+            }
         }
         let round = verifyRound
         let open = { [weak self] in
-            guard let self, gen == self.generation, round == self.verifyRound, self.activeCore?.id == core.id
+            guard let self, !self.needsRestart, gen == self.generation, round == self.verifyRound,
+                self.activeCore?.id == core.id
             else { return }
             self.setAdmission(exit)
             self.routeState = .verified(ip: exit)
-            self.scheduleRecheck(gen: gen, core: core, missing: results.contains { $0.ip == nil }, delay: delay)
+            if repairWhenQuiet {
+                self.whenQuiet(gen: gen, core: core, until: ProcessInfo.processInfo.systemUptime + delay,
+                               delay: min(delay * 2, 300))
+                return
+            }
+            self.scheduleRecheck(gen: gen, core: core, missing: self.lastProofWasPartial, delay: delay,
+                                 repairCheck: repairCheck)
         }
         if !Region.shared.isKnown(exit), let session = witnessSession {
             Region.shared.lookup(exit, through: session) { [weak self] zone in
-                self?.log("time zone of the exit: " + (zone ?? "not known yet, pages see the phone's clock"))
+                guard let self else { return }
+                // Pages that follow the server's clock never get the phone's instead: without a zone for this
+                // exit they wait, with the reason, and the services are asked again (regression test).
+                if zone == nil, Region.shared.followsServer, Region.shared.knownZone(for: exit) == nil {
+                    guard !self.needsRestart, gen == self.generation, round == self.verifyRound,
+                        self.activeCore?.id == core.id
+                    else { return }
+                    let said = Region.shared.unsettled(exit) ?? "0/\(Region.services.count)"
+                    self.log("time zone of the exit: not known (\(said)) — websites wait")
+                    self.revokeAdmission()
+                    self.routeState = .reconnecting(.zoneUnknown(said))
+                    self.retryDelay = max(self.retryDelay, 10)
+                    self.scheduleRetry(gen: gen, core: core)
+                    return
+                }
+                self.log("time zone of the exit: " + (zone ?? Region.shared.knownZone(for: exit) ?? "the phone's (by setting)"))
                 open()
             }
         } else {
@@ -544,7 +783,9 @@ final class TunnelController {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
     }
 
-    private func scheduleRecheck(gen: Int, core: XrayEngine.Running, missing: Bool, delay: TimeInterval) {
+    private func scheduleRecheck(
+        gen: Int, core: XrayEngine.Running, missing: Bool, delay: TimeInterval, repairCheck: TimeInterval?
+    ) {
         let round = verifyRound
         let task = DispatchWorkItem { [weak self] in
             guard let self, gen == self.generation, self.activeCore?.id == core.id, round == self.verifyRound
@@ -552,7 +793,26 @@ final class TunnelController {
             self.verify(gen: gen, core: core, missingDoorDelay: missing ? min(delay * 2, 300) : 30)
         }
         periodicCheck = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + (missing ? delay : 600), execute: task)
+        let interval = missing ? min(delay, repairCheck ?? delay) : 600
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: task)
+    }
+
+    /// A check (and a rebuild it finds due) waits while pages exchange bytes, up to `until` (system uptime).
+    private func whenQuiet(gen: Int, core: XrayEngine.Running, until: TimeInterval, delay: TimeInterval) {
+        periodicCheck?.cancel()
+        let round = verifyRound
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.generation, self.activeCore?.id == core.id, round == self.verifyRound
+            else { return }
+            self.periodicCheck = nil
+            if self.gate.pagesBusy(), ProcessInfo.processInfo.systemUptime < until {
+                self.whenQuiet(gen: gen, core: core, until: until, delay: delay)
+                return
+            }
+            self.verify(gen: gen, core: core, missingDoorDelay: delay)
+        }
+        periodicCheck = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: task)
     }
 
     private static func summary(_ results: [KindWitness]) -> String {
@@ -564,11 +824,11 @@ final class TunnelController {
     }
 
     /// Ask the exit's time zone again (Settings turned «server's clock» on for an exit not asked yet).
+    /// «Время как у сервера» turned on while pages run: with the zone of this exit not known they must not keep the
+    /// phone's clock — the exit is checked again and pages wait until the zone is known.
     func learnZone() {
-        guard case .verified(let ip) = routeState, !Region.shared.isKnown(ip), let session = witnessSession else { return }
-        Region.shared.lookup(ip, through: session) { [weak self] zone in
-            self?.log("time zone of the exit: " + (zone ?? "not known yet, pages see the phone's clock"))
-        }
+        guard case .verified(let ip) = routeState, Region.shared.knownZone(for: ip) == nil else { return }
+        check(reason: "server time turned on, its zone not known")
     }
 
     private static func importProvisionedKey() {
@@ -600,8 +860,62 @@ final class TunnelController {
     /// Accept a new exit address the person confirmed (e.g. the server moved).
     func acceptExit(_ ip: String) {
         guard var profile = ProfileStore.shared.active else { return }
+        guard case .mismatch(_, let seen) = routeState, seen == ip, self.profileID == profile.id else { return }
         profile.exitIPv4 = ip
-        try? ProfileStore.shared.upsert(profile, updating: profile.id)
-        activate(profile)
+        do {
+            let stored = try ProfileStore.shared.upsert(profile, updating: profile.id)
+            activate(stored)
+        } catch {
+            revokeAdmission()
+            log("the new exit address was not saved: \(error.localizedDescription)")
+            routeState = .failed(error.localizedDescription)
+        }
+    }
+}
+
+/// Rebuild a known transport once per outage while another one still works. A rebuild counts
+/// after the fresh core proves a route; silence during the replacement leaves room for repair.
+struct TransportRecovery {
+    enum Step: Equatable {
+        case regular
+        case recheck(after: TimeInterval)
+        case restart(kinds: [String])
+    }
+
+    private static let patience: TimeInterval = 20
+    private var known: Set<String> = []
+    private var attempted: Set<String> = []
+    private var repairing: Set<String> = []
+    private var missingSince: [String: TimeInterval] = [:]
+    private var due: Set<String> = []
+
+    mutating func interruptObservation() { missingSince.removeAll() }
+
+    /// The fresh core for the kinds `observe` found due starts now (it may wait for quiet pages).
+    mutating func repair() {
+        repairing = due
+        due.removeAll()
+        interruptObservation()
+    }
+
+    mutating func repairCouldNotBeChecked() {
+        interruptObservation()
+        repairing.removeAll()
+    }
+
+    mutating func observe(proven: Set<String>, now: TimeInterval) -> Step {
+        known.formUnion(proven)
+        attempted.formUnion(repairing)
+        attempted.subtract(proven)
+        repairing.removeAll()
+        let missing = known.subtracting(proven).subtracting(attempted)
+        missingSince = missingSince.filter { missing.contains($0.key) }
+        for kind in missing where missingSince[kind] == nil { missingSince[kind] = now }
+        due.removeAll()
+        guard let first = missingSince.values.min() else { return .regular }
+        let remaining = Self.patience - (now - first)
+        if remaining > 0 { return .recheck(after: remaining) }
+        due = missing
+        return .restart(kinds: missing.sorted())
     }
 }

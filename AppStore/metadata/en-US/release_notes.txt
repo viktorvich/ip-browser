@@ -1,1 +1,3 @@
-IPSurf has a new Liquid Horizon icon and one bottom bar that makes room for the page as you scroll. This update improves page search, keyboard and accessibility layouts. If one connection to your server stops responding, IPSurf switches faster when the other connection is available. Pages can keep using a verified connection while address check services are unavailable. Your servers, profiles, tabs, bookmarks, and website data carry over.
+We’ve strengthened the connection to your server. IPSurf checks the exit address of each connection and leaves out any route that would show websites a different IP.
+
+You can now switch servers without losing your tabs or sign-ins. This update also adds subscription imports and improves connectivity on IPv6 networks.

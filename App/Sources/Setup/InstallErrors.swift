@@ -22,6 +22,25 @@ struct InstallProblem: LocalizedError {
         return text
     }
 
+    /// The server's protection against password guessing (fail2ban, which the installer sets up) closes SSH to an
+    /// address for 10 minutes after 5 wrong passwords. A refused SSH port right after this app's own wrong password
+    /// to that server, or on a server whose SSH answered this app before, is most likely that ban: the person is told
+    /// to wait, not that SSH is off. Behind a VPN app on the device (a local TUN proxy answers the connection itself)
+    /// the same refusal arrives as a reset before SSH starts, or as silence: after this app's own wrong password
+    /// those are the ban too (seen 17.12 behind a VPN client on a Mac). Wrong passwords are remembered per server for a
+    /// day, in memory only.
+    func throughGuessingProtection(port: Int, knownServer: Bool) -> InstallProblem {
+        let server = "\(host):\(port)"
+        if code == "auth" {
+            LoginRefusals.shared.note(server)
+            return self
+        }
+        let refusedHere = LoginRefusals.shared.recent(server)
+        guard code == "refused" && (knownServer || refusedHere) || ["reset", "timeout"].contains(code) && refusedHere
+        else { return self }
+        return .init(code: "banned", detail: detail, host: host)
+    }
+
     /// An SSH-level failure before the installer could run; what the server already said
     /// (key exchange, offered login methods) decides between «your network» and «the server».
     static func ssh(_ error: Error, session: SSHExec) -> InstallProblem {
@@ -95,5 +114,25 @@ struct InstallProblem: LocalizedError {
             return .init(code: "reset", detail: where_, host: host)
         }
         return .init(code: "other", detail: text, host: host)
+    }
+}
+
+/// When this app's own password was last refused by each server (host:port), for a day.
+final class LoginRefusals: @unchecked Sendable {
+    static let shared = LoginRefusals()
+    private let lock = NSLock()
+    private var refused: [String: Date] = [:]
+
+    func note(_ server: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        refused[server] = Date()
+    }
+
+    func recent(_ server: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        refused = refused.filter { $0.value > Date(timeIntervalSinceNow: -86_400) }
+        return refused[server] != nil
     }
 }

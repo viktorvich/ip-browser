@@ -14,6 +14,7 @@ struct SettingsView: View {
     @ObservedObject private var library = BrowserLibrary.shared
     @State private var confirm: Confirm?
     @State private var tick = 0  // refreshes the server row after changes in Servers
+    @State private var pickingServer = false
 
     enum Confirm: Identifiable {
         case history, data
@@ -22,6 +23,7 @@ struct SettingsView: View {
 
     /// What clock websites see now, in words.
     private var zoneFooter: String {
+        if TunnelController.shared.state == .direct { return L("settings.zone.directNote") }
         guard zoneFromServer else { return String(format: L("settings.zone.off"), TimeZone.current.identifier) }
         var ip = ProfileStore.shared.active?.exitIPv4
         if case .verified(let seen) = TunnelController.shared.state { ip = seen }
@@ -34,12 +36,32 @@ struct SettingsView: View {
             List {
                 Section {
                     NavigationLink {
-                        ServersView().onDisappear { tick += 1 }
+                        ProfilesView().onDisappear { tick += 1 }
                     } label: {
                         serverRow
                     }
+                    if let p = ProfileStore.shared.active, !p.isDirect {
+                        Button {
+                            pickingServer = true
+                        } label: {
+                            SettingsRow(icon: "server.rack", color: .blue, title: L("settings.server"),
+                                        value: p.serverName)
+                        }
+                        .foregroundStyle(Color.primary)
+                    }
                 } header: {
-                    Text(L("settings.server"))
+                    Text(L("settings.profile"))
+                } footer: {
+                    Text(seenFooter)
+                }
+
+                Section {
+                    NavigationLink {
+                        ServersView().onDisappear { tick += 1 }
+                    } label: {
+                        SettingsRow(icon: "square.stack.3d.up.fill", color: .indigo, title: L("servers.catalog"),
+                                    value: catalogCount)
+                    }
                 }
 
                 Section {
@@ -137,6 +159,16 @@ struct SettingsView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle(L("settings"))
+            .sheet(isPresented: $pickingServer) {
+                if let p = ProfileStore.shared.active {
+                    NavigationStack {
+                        ServerPicker(purpose: .assign(p.id)) {
+                            pickingServer = false
+                            tick += 1
+                        }
+                    }
+                }
+            }
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L("done"), action: onDone) } }
             .confirmationDialog(
                 confirm == .history ? L("library.clear") : L("settings.clear"),
@@ -149,6 +181,30 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    /// What sites take this profile for: the country most location services give, and Google's own when it differs.
+    private var seenFooter: String {
+        let _ = tick
+        guard let p = ProfileStore.shared.active else { return "" }
+        if p.isDirect { return L("settings.seen.direct") }
+        var ip = p.exitIPv4
+        if case .verified(let seen) = TunnelController.shared.state { ip = seen }
+        guard let l = Region.shared.located(ip), let country = Region.country(l.country) else { return "" }
+        var text = String(format: L("settings.seen"), (Region.flag(l.country) ?? "") + " " + country, l.votes, l.total)
+        if let g = l.google, let gc = Region.country(g) {
+            text += "\n" + String(format: L("settings.seen.google"), (Region.flag(g) ?? "") + " " + gc)
+        }
+        return text
+    }
+
+    /// «2 · 1 подписка»
+    private var catalogCount: String {
+        let _ = tick
+        let store = ProfileStore.shared
+        let own = store.ownServers.count
+        let subs = store.sources.count
+        return subs == 0 ? "\(own)" : String(format: L("settings.catalog.count"), own, subs)
     }
 
     private var serverRow: some View {
@@ -173,15 +229,18 @@ struct SettingsView: View {
         case .starting, .reconnecting:
             detail = tunnel.verificationTitle
             color = .orange
+        case .direct:
+            detail = L("profile.direct.detail")
+            color = .blue
         }
         return HStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.blue.gradient).frame(
                     width: 30, height: 30)
-                Image(systemName: "server.rack").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                Image(systemName: "person.crop.circle.fill").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(p.map { ($0.flag.map { $0 + " " } ?? "") + $0.title } ?? L("settings.server.add")).foregroundStyle(
+                Text(p.map { ($0.flag.map { $0 + " " } ?? "") + $0.title } ?? L("settings.profile.none")).foregroundStyle(
                     Color.primary)
                 HStack(spacing: 5) {
                     Circle().fill(color).frame(width: 7, height: 7)

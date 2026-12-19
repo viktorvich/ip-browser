@@ -1,3 +1,4 @@
+import SwiftUI
 import UIKit
 import WebKit
 
@@ -61,7 +62,23 @@ extension BrowserController {
                         [weak self] _ in self?.showServers()
                     },
                 ]))
+        if let active = store.active, !active.isDirect, store.servers.count > 1 {
+            groups.insert(
+                UIAction(title: L("profiles.server"), image: UIImage(systemName: "arrow.triangle.swap")) {
+                    [weak self] _ in self?.pickServer(for: active.id)
+                }, at: groups.count - 1)
+        }
         return groups
+    }
+
+    /// Another server for this profile (its address and country change; the person is told before).
+    func pickServer(for id: UUID, asking: Server? = nil) {
+        var host: UIViewController?
+        host = UIHostingController(
+            rootView: NavigationStack {
+                ServerPicker(purpose: .assign(id), asking: asking) { host?.dismiss(animated: true) }
+            })
+        present(host!, animated: true)
     }
 
     /// Switch the whole browser to a profile: the old profile's pages close (their tabs are

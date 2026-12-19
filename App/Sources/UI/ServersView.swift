@@ -1,20 +1,238 @@
 import CoreImage.CIFilterBuiltins
 import Crypto
+import NIOSSH
 import SwiftUI
 import VisionKit
 
-/// Servers = profiles: add one in a few taps (install on my VPS / paste or scan a key), pick
-/// the active one, rename, share access with another device, remove (with all its data).
-struct ServersView: View {
+/// Profiles: separate browsers (website data, tabs, favourites, history, clock), each going out through one server;
+/// «Напрямую» has none. Pick the active one, make a new one on any server, change a profile's server (its data
+/// stays), rename, remove (with all its data).
+struct ProfilesView: View {
     var onDone: (() -> Void)? = nil
     @State private var profiles = ProfileStore.shared.profiles
     @State private var activeID = ProfileStore.shared.active?.id
-    @State private var sheet: Sheet?
     @State private var error: String?
     @State private var renaming: ServerProfile?
     @State private var newName = ""
     @State private var removing: ServerProfile?
-    @State private var pendingImport: (incoming: ServerProfile, existing: ServerProfile)?
+    @State private var picking: ServerPicker.Purpose?
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(profiles) { p in
+                    Button {
+                        activate(p)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: p.id == activeID ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(Color.accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text((p.isDirect ? "" : (p.flag.map { $0 + " " } ?? "")) + p.title)
+                                    .font(.body.weight(.semibold)).foregroundStyle(Color.primary)
+                                Text(ProfilesView.subtitle(p)).font(.caption).foregroundStyle(Color.secondary)
+                            }
+                            Spacer()
+                            if p.isDirect { Image(systemName: "network").foregroundStyle(.secondary) }
+                        }
+                    }
+                    .accessibilityIdentifier("profile-" + p.title)
+                    .swipeActions {
+                        if !p.isDirect { Button(L("delete"), role: .destructive) { removing = p } }
+                        Button(L("profiles.rename")) {
+                            newName = p.title
+                            renaming = p
+                        }.tint(.blue)
+                    }
+                    .contextMenu {
+                        if !p.isDirect {
+                            Button { picking = .assign(p.id) } label: {
+                                Label(L("profiles.server"), systemImage: "server.rack")
+                            }
+                        }
+                        Button {
+                            newName = p.title
+                            renaming = p
+                        } label: {
+                            Label(L("profiles.rename"), systemImage: "pencil")
+                        }
+                        if !p.isDirect {
+                            Button(role: .destructive) { removing = p } label: { Label(L("delete"), systemImage: "trash") }
+                        }
+                    }
+                }
+            } footer: {
+                Text(L("profiles.footer"))
+            }
+            Section {
+                Button { picking = .newProfile } label: { Label(L("profiles.new"), systemImage: "plus.circle") }
+                    .disabled(ProfileStore.shared.servers.isEmpty)
+                NavigationLink { ServersView() } label: { Label(L("servers.catalog"), systemImage: "server.rack") }
+            }
+        }
+        .navigationTitle(L("profiles"))
+        .toolbar { if let onDone { ToolbarItem(placement: .confirmationAction) { Button(L("done"), action: onDone) } } }
+        .onReceive(NotificationCenter.default.publisher(for: ProfileStore.changed)) { _ in refresh() }
+        .onAppear(perform: refresh)
+        .sheet(item: $picking) { purpose in
+            NavigationStack { ServerPicker(purpose: purpose) { picking = nil; refresh() } }
+        }
+        .alert(L("action.failed"), isPresented: .constant(error != nil), actions: { Button("OK") { error = nil } },
+               message: { Text(error ?? "") })
+        .alert(L("profiles.rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField(L("profiles.rename"), text: $newName)
+            Button(L("cancel"), role: .cancel) { renaming = nil }
+            Button(L("done")) { rename() }
+        }
+        .confirmationDialog(
+            removing.map { String(format: L("profiles.remove.title"), $0.title) } ?? "",
+            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible
+        ) {
+            Button(L("delete"), role: .destructive) {
+                if let p = removing { remove(p) }
+                removing = nil
+            }
+        } message: {
+            Text(L("profiles.remove.detail"))
+        }
+    }
+
+    /// «Example · 203.0.113.87» / «Напрямую: сайты видят ваш адрес».
+    static func subtitle(_ p: ServerProfile) -> String {
+        if p.isDirect { return L("profile.direct.detail") }
+        return [p.serverName != p.title ? p.serverName : nil, p.exitIPv4 ?? L("server.exitUnknown")]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func refresh() {
+        profiles = ProfileStore.shared.profiles
+        activeID = ProfileStore.shared.active?.id
+    }
+    /// The browser switches pages, website data and tunnel together.
+    private func activate(_ p: ServerProfile) {
+        activeID = p.id
+        ProfileStore.requestSwitch(to: p.id)
+    }
+    private func remove(_ p: ServerProfile) {
+        do { try ProfileStore.shared.remove(p.id) } catch { self.error = error.localizedDescription }  // the browser deletes its pages and data
+        refresh()
+    }
+    private func rename() {
+        guard var p = renaming else { return }
+        let name = newName.trimmingCharacters(in: .whitespaces)
+        renaming = nil
+        guard !name.isEmpty else { return }
+        p.name = name
+        do {
+            if p.isDirect { try ProfileStore.shared.renameDirect(name) } else { try ProfileStore.shared.upsert(p, updating: p.id) }
+        } catch { self.error = error.localizedDescription }
+        refresh()
+        NotificationCenter.default.post(name: Region.changed, object: nil)  // the bar shows the new name
+    }
+}
+
+/// Every server the app knows, mine and those of each subscription, to go out through: for a profile (its exit
+/// address and country change, so the person is told before) or for a new profile.
+struct ServerPicker: View {
+    enum Purpose: Identifiable {
+        case assign(UUID)
+        case newProfile
+        var id: String {
+            switch self {
+            case .assign(let p): p.uuidString
+            case .newProfile: "new"
+            }
+        }
+    }
+    let purpose: Purpose
+    let onDone: () -> Void
+    @State private var asking: Server?
+    @State private var error: String?
+
+    /// `asking`: a server whose warning shows at once (the lab's screenshot of the warning).
+    init(purpose: Purpose, asking: Server? = nil, onDone: @escaping () -> Void) {
+        self.purpose = purpose
+        self.onDone = onDone
+        _asking = State(initialValue: asking)
+    }
+
+    private var profile: ServerProfile? {
+        if case .assign(let id) = purpose { return ProfileStore.shared.profiles.first { $0.id == id } }
+        return nil
+    }
+
+    var body: some View {
+        let store = ProfileStore.shared
+        List {
+            if !store.ownServers.isEmpty {
+                Section(L("servers.mine")) { ForEach(store.ownServers) { row($0) } }
+            }
+            ForEach(store.sources) { source in
+                Section(source.name) { ForEach(store.servers(of: source.id)) { row($0) } }
+            }
+        }
+        .navigationTitle(profile.map { String(format: L("picker.title"), $0.title) } ?? L("profiles.new"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .cancellationAction) { Button(L("cancel"), action: onDone) } }
+        .alert(
+            asking.map { String(format: L("picker.confirm.title"), $0.name) } ?? "",
+            isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } })
+        ) {
+            Button(L("picker.confirm")) {
+                if let s = asking { use(s) }
+                asking = nil
+            }
+            Button(L("cancel"), role: .cancel) { asking = nil }
+        } message: {
+            Text(profile.map { String(format: L("picker.confirm.detail"), $0.title) } ?? "")
+        }
+        .alert(L("action.failed"), isPresented: .constant(error != nil), actions: { Button("OK") { error = nil } },
+               message: { Text(error ?? "") })
+    }
+
+    private func row(_ s: Server) -> some View {
+        Button {
+            if case .assign = purpose {
+                if s.id != profile?.serverID { asking = s }
+            } else {
+                use(s)
+            }
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text((s.flag.map { $0 + " " } ?? "") + s.name).foregroundStyle(Color.primary)
+                    Text(ServersView.detail(s)).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if s.id == profile?.serverID { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+            }
+        }
+        .accessibilityIdentifier("server-" + s.name)
+    }
+
+    private func use(_ s: Server) {
+        do {
+            switch purpose {
+            case .assign(let id):
+                try ProfileStore.shared.assign(id, server: s.id)
+                ProfileStore.requestSwitch(to: id)  // a fresh core for the new server; the profile's pages stay
+            case .newProfile:
+                let p = try ProfileStore.shared.newProfile(named: s.name, server: s.id)
+                ProfileStore.requestSwitch(to: p.id)
+            }
+            onDone()
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+/// Servers and subscriptions: the person's own servers (installed by this app or added by key: share, rename,
+/// remove when no profile uses them) and subscriptions (refresh, rename, remove), plus the two ways to add.
+struct ServersView: View {
+    @State private var tick = 0
+    @State private var sheet: Sheet?
+    @State private var error: String?
+    @State private var renaming: Server?
+    @State private var newName = ""
 
     enum Sheet: Identifiable {
         case install, importKey
@@ -28,83 +246,70 @@ struct ServersView: View {
         }
     }
 
+    /// «🇫🇮 · 203.0.113.87 · HOP + XHTTP · в профилях: Работа».
+    static func detail(_ s: Server) -> String {
+        var parts = [s.exitIPv4 ?? L("server.exitUnknown"), s.doorNames.joined(separator: " + ")]
+        let users = ProfileStore.shared.users(of: s.id).map(\.title)
+        if !users.isEmpty { parts.append(String(format: L("servers.usedBy"), users.joined(separator: ", "))) }
+        if s.gone == true { parts.append(L("servers.gone")) }
+        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     var body: some View {
+        let _ = tick
+        let store = ProfileStore.shared
         List {
-            if profiles.isEmpty {
-                Section { Text(L("servers.empty")).foregroundStyle(.secondary) }
-            }
-            if !profiles.isEmpty {
-                Section(L("servers")) {
-                    ForEach(profiles) { p in
+            Section {
+                if store.ownServers.isEmpty { Text(L("servers.empty")).foregroundStyle(.secondary) }
+                ForEach(store.ownServers) { s in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text((s.flag.map { $0 + " " } ?? "") + s.name).font(.body.weight(.semibold))
+                            Text(Self.detail(s)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
                         Button {
-                            activate(p)
+                            sheet = .share(ServerProfile.of(s))
                         } label: {
-                            HStack {
-                                Image(systemName: p.id == activeID ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(Color.accentColor)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text((p.flag.map { $0 + " " } ?? "") + p.title).font(.body.weight(.semibold))
-                                        .foregroundStyle(Color.primary)
-                                    Text(
-                                        [p.exitIPv4 ?? L("server.exitUnknown"), p.kinds.joined(separator: " + ")]
-                                            .joined(separator: " · ")
-                                    )
-                                    .font(.caption).foregroundStyle(Color.secondary)
-                                }
-                                Spacer()
-                                Button {
-                                    sheet = .share(p)
-                                } label: {
-                                    Image(systemName: "qrcode")
-                                        .foregroundStyle(Color.accentColor)
-                                        .frame(width: 36, height: 36)
-                                        .contentShape(Rectangle())
-                                }.buttonStyle(.borderless)
-                            }
+                            Image(systemName: "qrcode").foregroundStyle(Color.accentColor).frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.borderless)
+                    }
+                    .swipeActions {
+                        if store.users(of: s.id).isEmpty {
+                            Button(L("delete"), role: .destructive) { removeServer(s) }
                         }
-                        .swipeActions {
-                            Button(L("delete"), role: .destructive) { removing = p }
-                            Button(L("profiles.rename")) {
-                                newName = p.title
-                                renaming = p
-                            }.tint(.blue)
-                        }
-                        .contextMenu {
-                            Button { duplicate(p) } label: {
-                                Label(L("profiles.copy"), systemImage: "doc.on.doc")
-                            }
-                            Button {
-                                newName = p.title
-                                renaming = p
-                            } label: {
-                                Label(L("profiles.rename"), systemImage: "pencil")
-                            }
-                            Button(role: .destructive) {
-                                removing = p
-                            } label: {
-                                Label(L("delete"), systemImage: "trash")
-                            }
+                        Button(L("profiles.rename")) {
+                            newName = s.name
+                            renaming = s
+                        }.tint(.blue)
+                    }
+                }
+            } header: {
+                Text(L("servers.mine"))
+            }
+            Section {
+                ForEach(store.sources) { source in
+                    NavigationLink { SourceView(sourceID: source.id) } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(source.name)
+                            Text(SourceView.summary(source)).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
+                if store.sources.isEmpty { Text(L("sub.none")).foregroundStyle(.secondary) }
+            } header: {
+                Text(L("sub.title"))
             }
             Section {
-                Button {
-                    sheet = .install
-                } label: {
-                    Label(L("servers.install"), systemImage: "server.rack")
-                }
-                Button {
-                    sheet = .importKey
-                } label: {
-                    Label(L("servers.import"), systemImage: "qrcode.viewfinder")
-                }
+                Button { sheet = .install } label: { Label(L("servers.install"), systemImage: "server.rack") }
+                Button { sheet = .importKey } label: { Label(L("servers.import"), systemImage: "qrcode.viewfinder") }
             } footer: {
-                Text(L("servers.footer") + "\n\n" + L("profiles.footer"))
+                Text(L("servers.footer"))
             }
         }
-        .navigationTitle(L("servers"))
-        .toolbar { if let onDone { ToolbarItem(placement: .confirmationAction) { Button(L("done"), action: onDone) } } }
+        .navigationTitle(L("servers.catalog"))
+        .onReceive(NotificationCenter.default.publisher(for: ProfileStore.changed)) { _ in tick += 1 }
         .sheet(item: $sheet) { s in
             switch s {
             case .install: InstallView { p in added(p) }
@@ -112,94 +317,154 @@ struct ServersView: View {
             case .share(let p): ShareView(profile: p)
             }
         }
-        .alert(
-            L("error.title"), isPresented: .constant(error != nil), actions: { Button("OK") { error = nil } },
-            message: { Text(error ?? "") }
-        )
-        .alert(L("profiles.rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }))
-        {
+        .alert(L("action.failed"), isPresented: .constant(error != nil), actions: { Button("OK") { error = nil } },
+               message: { Text(error ?? "") })
+        .alert(L("profiles.rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField(L("profiles.rename"), text: $newName)
             Button(L("cancel"), role: .cancel) { renaming = nil }
-            Button(L("done")) { rename() }
-        }
-        .confirmationDialog(
-            pendingImport.map { String(format: L("key.update.title"), $0.existing.title) } ?? "",
-            isPresented: Binding(get: { pendingImport != nil }, set: { if !$0 { pendingImport = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button(L("key.update")) {
-                if let pair = pendingImport {
-                    pendingImport = nil
-                    commitImport(pair.incoming, updating: pair.existing.id)
+            Button(L("done")) {
+                let name = newName.trimmingCharacters(in: .whitespaces)
+                if let s = renaming, !name.isEmpty {
+                    do { try ProfileStore.shared.renameServer(s.id, to: name) } catch { self.error = error.localizedDescription }
                 }
+                renaming = nil
+                NotificationCenter.default.post(name: Region.changed, object: nil)
             }
-            Button(L("key.addAsNew")) {
-                if let pair = pendingImport {
-                    pendingImport = nil
-                    commitImport(pair.incoming, updating: nil)
-                }
-            }
-        } message: {
-            Text(L("key.update.detail"))
-        }
-        .confirmationDialog(
-            removing.map { String(format: L("profiles.remove.title"), $0.title) } ?? "",
-            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button(L("delete"), role: .destructive) {
-                if let p = removing { remove(p) }
-                removing = nil
-            }
-        } message: {
-            Text(L("profiles.remove.detail"))
         }
     }
 
+    /// A new server or key: the browser asks whether a key to a known server updates it, then switches to it.
     private func added(_ p: ServerProfile) {
         sheet = nil
-        if p.origin == .imported, let old = ProfileStore.shared.existing(for: p) {
-            pendingImport = (p, old)
+        BrowserController.current?.added(p)
+    }
+    private func removeServer(_ s: Server) {
+        do { try ProfileStore.shared.removeServer(s.id) } catch { self.error = error.localizedDescription }
+    }
+}
+
+/// One subscription: its servers, when it was refreshed, refresh now, rename, remove.
+struct SourceView: View {
+    let sourceID: UUID
+    @Environment(\.dismiss) private var dismiss
+    @State private var tick = 0
+    @State private var working = false
+    @State private var error: String?
+    @State private var renaming = false
+    @State private var newName = ""
+    @State private var confirmRemove = false
+    @State private var picked: Server?
+    @State private var askDeviceWay: Source?
+
+    static func summary(_ s: Source) -> String {
+        let count = ProfileStore.shared.servers(of: s.id).count
+        var parts = [String(format: L("sub.count"), count)]
+        if let updated = s.updated {
+            parts.append(String(format: L("sub.updated"), RelativeDateTimeFormatter().localizedString(for: updated, relativeTo: Date())))
+        }
+        if let e = s.error, (s.tried ?? .distantPast) > (s.updated ?? .distantPast) { parts.append(String(format: L("sub.lastError"), e)) }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        let _ = tick
+        let store = ProfileStore.shared
+        List {
+            if let source = store.sources.first(where: { $0.id == sourceID }) {
+                Section {
+                    ForEach(store.servers(of: sourceID)) { s in
+                        Button { picked = s } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text((s.flag.map { $0 + " " } ?? "") + s.name).foregroundStyle(Color.primary)
+                                Text(ServersView.detail(s)).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } footer: {
+                    Text(Self.summary(source) + "\n\n" + L("sub.footer"))
+                }
+                Section {
+                    Button { refresh(source) } label: { Label(L("sub.refresh"), systemImage: "arrow.clockwise") }
+                        .disabled(working)
+                    Button {
+                        newName = source.name
+                        renaming = true
+                    } label: { Label(L("profiles.rename"), systemImage: "pencil") }
+                    Button(role: .destructive) { confirmRemove = true } label: {
+                        Label(L("sub.remove"), systemImage: "trash")
+                    }
+                }
+                if working { ProgressView() }
+                if let error { Text(error).foregroundStyle(.red).font(.footnote) }
+            }
+        }
+        .navigationTitle(store.sources.first { $0.id == sourceID }?.name ?? "")
+        .onReceive(NotificationCenter.default.publisher(for: ProfileStore.changed)) { _ in tick += 1 }
+        .confirmationDialog(
+            picked.map { String(format: L("sub.use.title"), $0.name) } ?? "",
+            isPresented: Binding(get: { picked != nil }, set: { if !$0 { picked = nil } }), titleVisibility: .visible
+        ) {
+            if let s = picked, let p = ProfileStore.shared.active, !p.isDirect, p.serverID != s.id {
+                Button(String(format: L("sub.use.profile"), p.title)) { use(s, in: p.id) }
+            }
+            if let s = picked {
+                Button(L("profiles.new")) { use(s, in: nil) }
+            }
+        } message: {
+            Text(L("picker.confirm.short"))
+        }
+        .alert(L("profiles.rename"), isPresented: $renaming) {
+            TextField(L("profiles.rename"), text: $newName)
+            Button(L("cancel"), role: .cancel) {}
+            Button(L("done")) {
+                let name = newName.trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty { try? ProfileStore.shared.renameSource(sourceID, to: name) }
+            }
+        }
+        .confirmationDialog(L("sub.remove.title"), isPresented: $confirmRemove, titleVisibility: .visible) {
+            Button(L("sub.remove"), role: .destructive) {
+                try? ProfileStore.shared.removeSource(sourceID)
+                dismiss()
+            }
+        } message: {
+            Text(L("sub.remove.detail"))
+        }
+        .confirmationDialog(L("sub.deviceWay.title"), isPresented: Binding(
+            get: { askDeviceWay != nil }, set: { if !$0 { askDeviceWay = nil } }), titleVisibility: .visible
+        ) {
+            Button(L("sub.deviceWay")) { if let s = askDeviceWay { refresh(s, deviceWay: true) } }
+        } message: {
+            Text(L("sub.deviceWay.detail"))
+        }
+    }
+
+    /// Through a server's proven exit; on «Напрямую» or without a server only on the person's word.
+    private func refresh(_ source: Source, deviceWay: Bool = false) {
+        guard let url = URL(string: source.url) else { return }
+        if TunnelController.shared.serverDoor == nil, !deviceWay {
+            askDeviceWay = source
             return
         }
-        do { activate(try ProfileStore.shared.upsert(p)) } catch { self.error = error.localizedDescription }
+        working = true
+        error = nil
+        Task { @MainActor in
+            do { _ = try await Subscriptions.refresh(source.id, url: url, deviceWay: deviceWay) } catch {
+                self.error = error.localizedDescription
+            }
+            working = false
+        }
     }
-    private func commitImport(_ p: ServerProfile, updating targetID: UUID?) {
+
+    private func use(_ s: Server, in profile: UUID?) {
         do {
-            let stored =
-                if let targetID {
-                    try ProfileStore.shared.upsert(p, updating: targetID)
-                } else {
-                    try ProfileStore.shared.insertNew(p)
-                }
-            activate(stored)
+            if let profile {
+                try ProfileStore.shared.assign(profile, server: s.id)
+                ProfileStore.requestSwitch(to: profile)
+            } else {
+                let p = try ProfileStore.shared.newProfile(named: s.name, server: s.id)
+                ProfileStore.requestSwitch(to: p.id)
+            }
         } catch { self.error = error.localizedDescription }
-    }
-    /// The browser switches pages, website data and tunnel together.
-    private func activate(_ p: ServerProfile) {
-        activeID = p.id
-        ProfileStore.requestSwitch(to: p.id)
-        profiles = ProfileStore.shared.profiles
-    }
-    private func duplicate(_ p: ServerProfile) {
-        do { activate(try ProfileStore.shared.duplicate(p.id)) } catch { self.error = error.localizedDescription }
-    }
-    private func remove(_ p: ServerProfile) {
-        try? ProfileStore.shared.remove(p.id)  // the browser deletes its pages and data
-        profiles = ProfileStore.shared.profiles
-        activeID = ProfileStore.shared.active?.id
-    }
-    private func rename() {
-        guard var p = renaming else { return }
-        let name = newName.trimmingCharacters(in: .whitespaces)
-        renaming = nil
-        guard !name.isEmpty else { return }
-        p.name = name
-        do {
-            try ProfileStore.shared.upsert(p)
-            profiles = ProfileStore.shared.profiles
-        } catch { self.error = error.localizedDescription }
-        NotificationCenter.default.post(name: Region.changed, object: nil)  // the bar shows the new name
     }
 }
 
@@ -211,6 +476,11 @@ struct InstallView: View {
     @State private var user = ""
     @State private var password = ""
     @State private var name = ""
+    @State private var login = Login.password
+    @State private var keyText = ""
+    @State private var keyPassphrase = ""
+    @State private var importingKey = false
+    @State private var deviceKeyLine: String?
     @State private var running = false
     @State private var steps: [String] = []
     @State private var fraction = 0.0
@@ -218,6 +488,27 @@ struct InstallView: View {
     @State private var networkBlocked = false
     /// The server showed another SSH key than the one this phone knows for it: that key, for this address and port.
     @State private var presentedKey: (host: String, port: Int, key: String)?
+
+    /// How the app logs in once to install: the root password, the person's own SSH key, or this iPhone's key
+    /// added at the hoster beforehand.
+    enum Login: String, CaseIterable, Identifiable {
+        case password, key, device
+        var id: String { rawValue }
+        var title: String { L("install.login." + rawValue) }
+    }
+    /// The person's key as read (never stored): its kind or why it cannot log in.
+    private var readKey: Result<Kit.SSHKey, Error>? {
+        let t = keyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : Result { try Kit.sshKey(t, passphrase: keyPassphrase) }
+    }
+    private var canStart: Bool {
+        guard !running, !host.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        switch login {
+        case .password: return !password.isEmpty
+        case .key: return (try? readKey?.get()) != nil
+        case .device: return true
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -233,8 +524,13 @@ struct InstallView: View {
                             TextField("root", text: $user).textInputAutocapitalization(.never).autocorrectionDisabled()
                                 .multilineTextAlignment(.trailing)
                         }
-                        LabeledContent(L("install.password")) {
-                            SecureField(L("install.password.hint"), text: $password).multilineTextAlignment(.trailing)
+                        Picker(L("install.login"), selection: $login) {
+                            ForEach(Login.allCases) { Text($0.title).tag($0) }
+                        }
+                        if login == .password {
+                            LabeledContent(L("install.password")) {
+                                SecureField(L("install.password.hint"), text: $password).multilineTextAlignment(.trailing)
+                            }
                         }
                         LabeledContent(L("install.port")) {
                             TextField("22", text: $port).keyboardType(.numberPad).multilineTextAlignment(.trailing)
@@ -246,6 +542,49 @@ struct InstallView: View {
                         Text(L("install.header"))
                     } footer: {
                         Text(L("install.footer"))
+                    }
+                    if login == .key {
+                        Section {
+                            TextEditor(text: $keyText).frame(minHeight: 90).font(.footnote.monospaced())
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .accessibilityIdentifier("sshKeyText")
+                            Button { importingKey = true } label: { Label(L("install.key.file"), systemImage: "doc") }
+                            LabeledContent(L("install.key.passphrase")) {
+                                SecureField(L("install.key.passphrase.hint"), text: $keyPassphrase)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                            switch readKey {
+                            case .success(let k):
+                                Label(k.kind + " · " + k.fingerprint, systemImage: "checkmark.seal").font(.footnote)
+                                    .foregroundStyle(.green)
+                            case .failure(let e):
+                                Text(e.localizedDescription).font(.footnote).foregroundStyle(.orange)
+                            case nil:
+                                EmptyView()
+                            }
+                        } header: {
+                            Text(L("install.key"))
+                        } footer: {
+                            Text(L("install.key.footer"))
+                        }
+                    }
+                    if login == .device {
+                        Section {
+                            if let line = deviceKeyLine {
+                                Text(line).font(.footnote.monospaced()).textSelection(.enabled)
+                                ShareLink(item: line) { Label(L("install.device.share"), systemImage: "square.and.arrow.up") }
+                                Button {
+                                    UIPasteboard.general.string = line
+                                } label: {
+                                    Label(L("install.device.copy"), systemImage: "doc.on.doc")
+                                }
+                            }
+                        } header: {
+                            Text(L("install.device"))
+                        } footer: {
+                            Text(L("install.device.footer"))
+                        }
+                        .task { deviceKeyLine = try? DeviceKey.publicLine() }
                     }
                     if !running && steps.isEmpty && error == nil {
                         Section {
@@ -309,8 +648,17 @@ struct InstallView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button(L("cancel")) { dismiss() }.disabled(running) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L("install.go")) { start() }.disabled(
-                        running || host.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty)
+                    Button(L("install.go")) { start() }.disabled(!canStart)
+                }
+            }
+            .fileImporter(isPresented: $importingKey, allowedContentTypes: [.data, .text, .item]) { result in
+                guard case .success(let url) = result else { return }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: url), data.count < 64 << 10 {
+                    keyText = String(decoding: data, as: UTF8.self)
+                } else {
+                    error = L("install.key.unreadable")
                 }
             }
         }
@@ -339,8 +687,15 @@ struct InstallView: View {
                 let pinned =
                     confirmed.flatMap { $0.host == host && $0.port == port ? $0.key : nil }
                     ?? ServerInstaller.knownHostKey(host: host, port: port)
+                let auth: SSHExec.Auth? =
+                    switch login {
+                    case .password: nil
+                    case .key: .key(try Kit.sshKey(keyText, passphrase: keyPassphrase).key)
+                    case .device: .key(NIOSSHPrivateKey(ed25519Key: try DeviceKey.key()))
+                    }
                 let p = try await ServerInstaller.install(
-                    host: host, port: port, user: user, password: password, name: name, pinnedHostKey: pinned
+                    host: host, port: port, user: user, password: login == .password ? password : "", login: auth,
+                    name: name, pinnedHostKey: pinned
                 ) { pr in
                     steps.append(pr.text)
                     if pr.step >= 0 { fraction = Double(pr.step) / Double(max(pr.total, 1)) }
@@ -348,6 +703,8 @@ struct InstallView: View {
                 await MainActor.run {
                     running = false
                     password = ""
+                    keyText = ""
+                    keyPassphrase = ""
                     onInstalled(p)
                 }
             } catch {
@@ -367,6 +724,9 @@ struct InstallView: View {
     }
 }
 
+/// «Добавить ключ или подписку»: a key from a server's owner (ipbrowser://, share links, pasted or scanned), a list
+/// of servers as text (mihomo/Clash, Stash, Xray, Base64), or a subscription link (https://…) whose servers any
+/// profile can then choose.
 struct ImportView: View {
     let onImported: (ServerProfile) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -374,25 +734,82 @@ struct ImportView: View {
     @State private var scanning = false
     @State private var editing = false
     @State private var error: String?
+    @State private var working = false
+    @State private var askDeviceWay = false
+    @State private var added: Source?
+    @State private var picked: Server?
 
-    /// The key as a person understands it: which server, which address websites will see.
-    private var decoded: Result<ServerProfile, Error>? { text.isEmpty ? nil : Result { try AccessKey.decode(text) } }
-    private var parsed: ServerProfile? { try? decoded?.get() }
+    /// What the text is.
+    private enum Read {
+        case key(ServerProfile)
+        case list([ProfileStore.Choice])
+        case subscription(URL)
+    }
+    private var read: Result<Read, Error>? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        if let url = Subscriptions.link(t) { return .success(.subscription(url)) }
+        if let key = try? AccessKey.decode(t) { return .success(.key(key)) }
+        return Result {
+            let found = try Kit.servers(t).servers
+            if found.count == 1 {
+                return .key(ServerProfile(name: found[0].name, links: found[0].links, exitIPv4: nil, origin: .imported))
+            }
+            return .list(found)
+        }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                if let p = parsed, !editing {
-                    Section(L("import.found")) {
-                        LabeledContent(L("import.server"), value: p.name)
-                        LabeledContent(L("import.exit"), value: p.exitIPv4 ?? L("server.exitUnknown"))
-                        LabeledContent(
-                            L("import.ways"), value: p.links.map { XrayEngine.kind(of: $0) }.joined(separator: ", "))
-                        Button(L("import.other")) {
-                            text = ""
-                            error = nil
+                if let source = added {
+                    Section {
+                        ForEach(ProfileStore.shared.servers(of: source.id)) { s in
+                            Button { picked = s } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(s.name).foregroundStyle(Color.primary)
+                                    Text(ServersView.detail(s)).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    } header: {
+                        Text(source.name)
+                    } footer: {
+                        Text(String(format: L("sub.added"), ProfileStore.shared.servers(of: source.id).count))
+                    }
+                } else if case .success(let r) = read, !editing {
+                    switch r {
+                    case .key(let p):
+                        Section(L("import.found")) {
+                            LabeledContent(L("import.server"), value: p.name)
+                            LabeledContent(L("import.exit"), value: p.exitIPv4 ?? L("server.exitUnknown"))
+                            LabeledContent(L("import.ways"), value: ServerProfile.doorNames(p.links).joined(separator: ", "))
+                        }
+                    case .list(let list):
+                        Section {
+                            ForEach(list, id: \.host) { c in
+                                Button {
+                                    onImported(ServerProfile(name: c.name, links: c.links, exitIPv4: nil, origin: .imported))
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(c.name).foregroundStyle(Color.primary)
+                                        Text(c.doors.joined(separator: " + ")).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        } header: {
+                            Text(L("import.list"))
+                        }
+                    case .subscription(let url):
+                        Section {
+                            LabeledContent(L("sub.address"), value: url.host ?? "")
+                        } header: {
+                            Text(L("sub.one"))
+                        } footer: {
+                            Text(L("sub.how"))
                         }
                     }
+                    Section { Button(L("import.other")) { text = ""; error = nil } }
                 } else {
                     Section {
                         PasteButton(payloadType: String.self) { values in
@@ -403,30 +820,27 @@ struct ImportView: View {
                             }
                         }
                         if DataScannerViewController.isSupported {
-                            Button {
-                                scanning = true
-                            } label: {
-                                Label(L("import.scan"), systemImage: "qrcode.viewfinder")
-                            }
+                            Button { scanning = true } label: { Label(L("import.scan"), systemImage: "qrcode.viewfinder") }
                         }
                         DisclosureGroup(L("import.manual"), isExpanded: $editing) {
                             TextEditor(text: $text).frame(minHeight: 100).font(.footnote.monospaced())
                                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                         }
-                    } header: {
-                        Text(L("import.header"))
                     } footer: {
                         Text(L("import.footer"))
                     }
                 }
+                if working { ProgressView() }
                 if let error { Section { Text(error).foregroundStyle(.red).font(.footnote) } }
             }
-            .navigationTitle(L("servers.import"))
+            .navigationTitle(L("import.title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(L("cancel")) { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L("import.add")) { add() }.disabled(parsed == nil)
+                ToolbarItem(placement: .cancellationAction) { Button(added == nil ? L("cancel") : L("done")) { dismiss() } }
+                if added == nil {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L("import.add")) { add() }.disabled(working || !canAdd)
+                    }
                 }
             }
             .sheet(isPresented: $scanning) {
@@ -437,14 +851,68 @@ struct ImportView: View {
                     check()
                 }.ignoresSafeArea()
             }
+            .confirmationDialog(L("sub.deviceWay.title"), isPresented: $askDeviceWay, titleVisibility: .visible) {
+                Button(L("sub.deviceWay")) { fetch(deviceWay: true) }
+            } message: {
+                Text(L("sub.deviceWay.detail"))
+            }
+            .confirmationDialog(
+                picked.map { String(format: L("sub.use.title"), $0.name) } ?? "",
+                isPresented: Binding(get: { picked != nil }, set: { if !$0 { picked = nil } }), titleVisibility: .visible
+            ) {
+                if let s = picked, let p = ProfileStore.shared.active, !p.isDirect {
+                    Button(String(format: L("sub.use.profile"), p.title)) { use(s, in: p.id) }
+                }
+                if let s = picked { Button(L("profiles.new")) { use(s, in: nil) } }
+            } message: {
+                Text(L("picker.confirm.short"))
+            }
         }
     }
-    /// Why a key is refused, in its own words (not a key at all, or a key without masking).
+
+    private var canAdd: Bool {
+        if case .success(let r) = read, case .list = r { return false }
+        return (try? read?.get()) != nil
+    }
+    /// Why a text is refused, in its own words (not a key at all, a key without masking, no usable server).
     private func check() {
-        if case .failure(let problem) = decoded { error = problem.localizedDescription } else { error = nil }
+        if case .failure(let problem) = read { error = problem.localizedDescription } else { error = nil }
     }
     private func add() {
-        do { onImported(try AccessKey.decode(text)) } catch { self.error = error.localizedDescription }
+        guard let r = try? read?.get() else { return check() }
+        switch r {
+        case .key(let p): onImported(p)
+        case .list: break
+        case .subscription: fetch(deviceWay: false)
+        }
+    }
+    /// Through the active profile's proven exit; without one only on the person's word.
+    private func fetch(deviceWay: Bool) {
+        guard case .success(.subscription(let url)) = read else { return }
+        if TunnelController.shared.serverDoor == nil, !deviceWay {
+            askDeviceWay = true
+            return
+        }
+        working = true
+        error = nil
+        Task { @MainActor in
+            do { added = try await Subscriptions.refresh(nil, url: url, deviceWay: deviceWay) } catch {
+                self.error = String(format: L("sub.failed.detail"), error.localizedDescription)
+            }
+            working = false
+        }
+    }
+    private func use(_ s: Server, in profile: UUID?) {
+        do {
+            if let profile {
+                try ProfileStore.shared.assign(profile, server: s.id)
+                ProfileStore.requestSwitch(to: profile)
+            } else {
+                let p = try ProfileStore.shared.newProfile(named: s.name, server: s.id)
+                ProfileStore.requestSwitch(to: p.id)
+            }
+            dismiss()
+        } catch { self.error = error.localizedDescription }
     }
 }
 
@@ -553,7 +1021,10 @@ struct ShareView: View {
             do {
                 try await ServerInstaller.revoke(profile, device: d)
                 if d == ownDevice {
-                    try? ProfileStore.shared.remove(profile.id)
+                    if let sid = profile.serverID {
+                        for p in ProfileStore.shared.users(of: sid) { try? ProfileStore.shared.remove(p.id) }
+                        try? ProfileStore.shared.removeServer(sid)
+                    }
                     dismiss()
                 } else {
                     await loadDevices()
@@ -628,23 +1099,14 @@ enum Settings {
     static var privacyText: String { text(L("privacy.file")) }
     /// The public home of the project; the console command installs from it, never from us.
     static let repository = "https://github.com/viktorvich/ip-browser"
-    /// Prefer the bundled installer's publication. A draft can precede the tag,
-    /// so a 404 selects the installer from the last verified public release.
+    /// The console uses exactly the installer in this build. A missing publication stops the command.
     static var consoleCommand: String { consoleCommand(for: ServerInstaller.script) }
     static func consoleCommand(for script: Data) -> String {
-        let bundled = SHA256.hash(data: script).map { String(format: "%02x", $0) }.joined()
-        let pin = text("console-installer").trimmingCharacters(in: .whitespacesAndNewlines)
-        let published = pin.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil ? pin : bundled
+        let digest = SHA256.hash(data: script).map { String(format: "%02x", $0) }.joined()
         let root = "https://raw.githubusercontent.com/viktorvich/ip-browser"
-        return [
-            "ipb_sha=\(bundled); ipb_fallback=\(published);",
-            "ipb_fetch() { curl -sSLo ipb.sh -w '%{http_code}'",
-            "\"\(root)/installer-$(printf %.12s \"$ipb_sha\")/Server/install.sh\"; };",
-            "ipb_status=$(ipb_fetch) &&",
-            "{ [ \"$ipb_status\" != 404 ] || { ipb_sha=$ipb_fallback; ipb_status=$(ipb_fetch); }; } &&",
-            "[ \"$ipb_status\" = 200 ] && printf '%s  ipb.sh\\n' \"$ipb_sha\" | sha256sum -c - &&",
-            "$(command -v sudo) bash ipb.sh install",
-        ].joined(separator: " ")
+        let url = "\(root)/installer-\(digest.prefix(12))/Server/install.sh"
+        return "curl --proto '=https' -fsSLo ipb.sh \(url) && "
+            + "echo \"\(digest)  ipb.sh\" | sha256sum -c - && $(command -v sudo) bash ipb.sh install"
     }
     static func text(_ name: String) -> String {
         Bundle.main.url(forResource: name, withExtension: "txt").flatMap {

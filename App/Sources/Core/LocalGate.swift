@@ -66,11 +66,10 @@ final class LocalGate {
         case wait, refuse
     }
 
-    /// The IP-echo hosts, and the time-zone services asked once per exit address (Region).
-    static let witnessHosts: Set<String> = [
+    /// The IP-echo hosts, and the location services asked once per exit address (Region).
+    static let witnessHosts: Set<String> = Set([
         "checkip.amazonaws.com:443", "api.ipify.org:443", "ipv4.icanhazip.com:443",
-        "ipapi.co:443", "ipwho.is:443", "api.ip.sb:443",
-    ]
+    ]).union(Region.services.map { $0.url.host! + ":443" })
 
     /// How long a page's CONNECT waits for its profile's route to be verified.
     var holdLimit: TimeInterval = 12
@@ -335,8 +334,8 @@ final class LocalGate {
         return URLCredential(user: Self.user(profile), password: password, persistence: .forSession)
     }
 
-    /// The core behind the gate. Nil = no tunnel: every CONNECT is refused locally. A new core
-    /// starts with no verified door: pages wait for the witness.
+    /// A replacement core starts with no verified door. In-flight streams belong to the old
+    /// core, but requests still waiting for the active profile can use the replacement.
     func setUpstream(_ running: XrayEngine.Running?) {
         queue.async {
             self.doors = running?.doors ?? []
@@ -348,16 +347,34 @@ final class LocalGate {
             self.pendingStalls = [:]
             self.cooldowns = [:]
             self.siteReplies = [:]
-            if running == nil { self.closeAll(includingWitness: true) }
+            if running == nil {
+                for bridge in Array(self.bridges.values) where bridge.isWitness || bridge.admittedThrough {
+                    bridge.stop()
+                }
+            }
         }
     }
+
+    /// The doors pages may use now, best first.
+    func verifiedPorts() -> [Int] { queue.sync { availableDoors } }
 
     /// The doors whose exit the witness saw as the profile's address, fastest first, with the
     /// time the witness took through each.
     func setVerified(_ list: [(port: Int, seconds: TimeInterval)], observedAt: [Int: TimeInterval] = [:]) {
         queue.async {
             let known = list.filter { item in self.doors.contains { $0.port == item.port } }
+            let revoked = Set(self.verified).subtracting(known.map(\.port))
             self.verified = known.map(\.port)
+            if !revoked.isEmpty {
+                for bridge in Array(self.bridges.values) where !bridge.isWitness {
+                    bridge.revokeDoors(revoked)
+                }
+                for port in revoked {
+                    self.pendingStalls.removeValue(forKey: port)
+                    self.cooldowns.removeValue(forKey: port)
+                    self.siteReplies.removeValue(forKey: port)
+                }
+            }
             // A proof collected before suspension cannot restore the door just because it arrived later.
             self.suspended = self.suspended.filter { port, since in
                 self.verified.contains(port) && (observedAt[port] ?? 0) <= since
@@ -383,6 +400,31 @@ final class LocalGate {
     /// Recent site traffic distinguishes a silent check from a silent route.
     func heardWebsite(since: TimeInterval) -> Bool {
         queue.sync { siteReplies.values.contains { $0 >= since } }
+    }
+
+    /// The verified doors through which a site's bytes arrived since `since` (system uptime): a slow link
+    /// full of a download keeps them working while a witness round times out on it.
+    func carryingDoors(since: TimeInterval) -> [Int] {
+        queue.sync { verified.filter { (siteReplies[$0] ?? -.infinity) >= since } }
+    }
+
+    /// Withdraw every verified door except these, keeping their measured times.
+    func keepVerified(_ ports: Set<Int>) {
+        queue.async {
+            let kept = self.verified.filter { ports.contains($0) }.map { (port: $0, seconds: self.latency[$0] ?? 1) }
+            self.setVerified(kept)
+        }
+    }
+
+    /// Pages are exchanging bytes: a connection still choosing its door after the browser spoke, or bytes
+    /// either way in the last 5 s. A fresh core would end them, so a rebuild waits (regression test).
+    func pagesBusy() -> Bool {
+        queue.sync {
+            let now = ProcessInfo.processInfo.systemUptime
+            return bridges.values.contains { bridge in
+                !bridge.isWitness && (bridge.choosing || (bridge.admittedThrough && now - bridge.activeAt < 5))
+            }
+        }
     }
 
     fileprivate func siteAnswered(on port: Int) {
@@ -611,6 +653,11 @@ private final class Bridge {
     private(set) var askedAt: Date?
     /// The browser was told «connected» (a door was chosen for it).
     private(set) var admittedThrough = false
+    /// When the browser or the site last sent bytes through this connection (system uptime).
+    private(set) var activeAt = ProcessInfo.processInfo.systemUptime
+    private var spoke = false
+    /// The browser has spoken and no door has answered yet.
+    var choosing: Bool { !stopped && admittedThrough && committed == nil && spoke }
     /// The profile whose page opened this connection (nil for the witness).
     private(set) var profile: UUID?
 
@@ -780,11 +827,12 @@ private final class Bridge {
         attempt.patienceArmed = true
         queue.asyncAfter(deadline: .now() + attempt.upstream.patience) { [weak self, weak attempt] in
             guard let self, let attempt, !self.stopped, self.committed == nil, !self.singleRecipient,
-                self.attempts.last === attempt
+                self.attempts.last === attempt, self.replayable, LocalGate.isHandshakeOnly(self.pending)
             else {
                 return
             }
-            if self.replayable, LocalGate.isHandshakeOnly(self.pending) { self.tryNextDoor() }
+            if self.candidates.isEmpty { self.gate?.routeFailed() }
+            self.tryNextDoor()
         }
     }
 
@@ -923,6 +971,8 @@ private final class Bridge {
         client.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, error in
             guard let self, !self.stopped else { return }
             if let data, !data.isEmpty {
+                self.spoke = true
+                self.activeAt = ProcessInfo.processInfo.systemUptime
                 if let committed = self.committed {
                     if self.askedAt == nil { self.askedAt = Date() }
                     committed.connection.send(
@@ -1000,6 +1050,7 @@ private final class Bridge {
             guard let self, !self.stopped else { return }
             if let data, !data.isEmpty {
                 self.heardAt = Date()
+                self.activeAt = ProcessInfo.processInfo.systemUptime
                 self.askedAt = nil
                 if !self.isWitness, let port = self.committedPort { self.gate?.siteAnswered(on: port) }
                 self.client.send(
@@ -1024,6 +1075,25 @@ private final class Bridge {
         let auth = status == 407 ? "Proxy-Authenticate: Basic realm=\"local\"\r\n" : ""
         let reply = "HTTP/1.1 \(status) Unavailable\r\n\(auth)Content-Length: 0\r\nConnection: close\r\n\r\n"
         client.send(content: Data(reply.utf8), completion: .contentProcessed { [weak self] _ in self?.stop() })
+    }
+
+    /// A withdrawn door cannot carry new bytes or receive a retry from an already admitted stream. Before the
+    /// site answered, only the tries through withdrawn doors end: a try through a door that stays goes on, and
+    /// with none left the connection moves to a staying door when that is safe (regression test).
+    func revokeDoors(_ ports: Set<Int>) {
+        guard admittedThrough else { return }
+        candidates.removeAll { ports.contains($0.port) }
+        if let committed {
+            if ports.contains(committed.upstream.port) { stop() }
+            return
+        }
+        for attempt in attempts where ports.contains(attempt.upstream.port) {
+            attempts.removeAll { $0 === attempt }
+            attempt.connection.cancel()
+            if attempt.sent > 0, !LocalGate.isReplaySafe(pending) { replayable = false }
+        }
+        guard attempts.isEmpty else { return }
+        if candidates.isEmpty || !replayable { stop() } else { tryNextDoor() }
     }
 
     func stop() {
