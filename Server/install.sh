@@ -829,10 +829,16 @@ ensure_security_updates() { # attempt record
     if [ ! -e "$UPDATES_CONF" ]; then record_updates "$rec" "file $UPDATES_CONF"; fi
     # after 20auto-upgrades, the switch Debian's and Ubuntu's own setup writes
     tmp=$(mktemp "${UPDATES_CONF%/*}/.ip-browser.XXXXXX") || return 1
-    printf '%s\n' '// IP Browser: security fixes install themselves (written by its installer, removed by its uninstall).' \
-      "// Which fixes, and that the server never restarts for them, stay unattended-upgrades' own settings." \
-      'APT::Periodic::Update-Package-Lists "1";' 'APT::Periodic::Unattended-Upgrade "1";' > "$tmp" \
-      && chmod 644 "$tmp" && mv -f "$tmp" "$UPDATES_CONF" || { rm -f "$tmp"; UPDATES_ERR="could not write $UPDATES_CONF"; return 1; }
+    if ! {
+      printf '%s\n' '// IP Browser: security fixes install themselves (written by its installer, removed by its uninstall).' \
+        "// Which fixes, and that the server never restarts for them, stay unattended-upgrades' own settings." \
+        'APT::Periodic::Update-Package-Lists "1";' 'APT::Periodic::Unattended-Upgrade "1";' > "$tmp" \
+        && chmod 644 "$tmp" && mv -f "$tmp" "$UPDATES_CONF"
+    }; then
+      rm -f "$tmp"
+      UPDATES_ERR="could not write $UPDATES_CONF"
+      return 1
+    fi
   fi
   for t in apt-daily.timer apt-daily-upgrade.timer; do
     if ! systemctl is-enabled --quiet "$t" 2>/dev/null; then

@@ -49,10 +49,10 @@
 curl --proto '=https' -fsSLo ipb.sh https://raw.githubusercontent.com/viktorvich/ip-browser/installer-522a9064d822/Server/install.sh && echo "522a9064d822e2c653435331e0258f2c64e4531cbb874d3b3b6c18a437f69a8e  ipb.sh" | sha256sum -c - && $(command -v sudo) bash ipb.sh install
 ```
 
-Проверка копии из репозитория в каталоге `Server/`
+В ветке `main` выполните проверку из каталога `Server/`. Для архива 1.0.5 используйте [контрольную сумму выпуска](https://github.com/viktorvich/ip-browser/blob/v1.0.5/README.ru.md#ваш-сервер).
 
 ```sh
-echo "522a9064d822e2c653435331e0258f2c64e4531cbb874d3b3b6c18a437f69a8e  install.sh" | sha256sum -c -
+echo "c01f90542059f71e3064b0fa80dba978a08a0c6cc7f3bb1b7727fc0d6c22710a  install.sh" | sha256sum -c -
 ```
 
 [Architecture](docs/ARCHITECTURE.md) · [Privacy / Конфиденциальность](docs/PRIVACY.md) · [Testing](docs/TESTING.md) · [Connection limits](docs/LEAKS.md)

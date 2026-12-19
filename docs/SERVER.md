@@ -5,7 +5,7 @@
 ```sh
 # from the app (over SSH):           [sudo] bash /tmp/ip-browser-install.XXXXXX install --device <name> --pubkey '<ssh-ed25519 …>' --endpoint <address you typed>
 # published console installer:          curl --proto '=https' -fsSLo ipb.sh https://raw.githubusercontent.com/viktorvich/ip-browser/installer-522a9064d822/Server/install.sh && echo "522a9064d822e2c653435331e0258f2c64e4531cbb874d3b3b6c18a437f69a8e  ipb.sh" | sha256sum -c - && $(command -v sudo) bash ipb.sh install
-# installer copied from this checkout: echo "522a9064d822e2c653435331e0258f2c64e4531cbb874d3b3b6c18a437f69a8e  install.sh" | sha256sum -c - && sudo bash install.sh install
+# installer copied from this checkout: echo "c01f90542059f71e3064b0fa80dba978a08a0c6cc7f3bb1b7727fc0d6c22710a  install.sh" | sha256sum -c - && sudo bash install.sh install
 # management (the app does these):   /usr/local/sbin/ip-browser-manage add-device --device <name> | list-devices | revoke-device --device <name> | status | uninstall
 ```
 

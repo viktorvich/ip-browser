@@ -39,7 +39,8 @@ for f in "$ROOT"/Kit/*.go; do case "$f" in *_test.go) ;; *) cp "$f" "$TREE/" ;; 
 (cd "$WORK/kitzip" && TZ=UTC zip -X -q -r "$PROXY/$KIT.zip" "ipsurf.invalid/ipsurfkit@$KIT")
 printf '{"Version":"%s","Time":"0001-01-01T00:00:00Z"}\n' "$KIT" > "$PROXY/$KIT.info"
 echo "$KIT" > "$PROXY/list"
-export GOPROXY="file://$WORK/kitproxy,$(go env GOPROXY)" GONOSUMDB=ipsurf.invalid
+base_proxy=$(go env GOPROXY)
+export GOPROXY="file://$WORK/kitproxy,$base_proxy" GONOSUMDB=ipsurf.invalid
 go get "ipsurf.invalid/ipsurfkit@$KIT"
 # iPhone and iPad only (device + simulator), iOS 17 minimum, libXray and Kit in one framework. -trimpath: Go records
 # source paths in runtime diagnostics otherwise.
