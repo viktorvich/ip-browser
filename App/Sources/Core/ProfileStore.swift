@@ -104,9 +104,10 @@ final class ProfileStore {
 
     private func view(_ e: Library.Entry) -> ServerProfile {
         guard let sid = e.server, let s = library.servers.first(where: { $0.id == sid }) else {
+            // Keep a broken binding visible and editable. Only an unbound profile is Direct.
             return ServerProfile(
                 id: e.id, name: e.name, links: [], exitIPv4: nil, origin: .imported, created: e.created,
-                management: nil, storeID: e.storeID, serverID: nil, serverName: nil, direct: true)
+                management: nil, storeID: e.storeID, serverID: e.server, serverName: nil, direct: e.server == nil)
         }
         return ServerProfile(
             id: e.id, name: e.name, links: s.links, exitIPv4: s.exitIPv4, origin: s.origin, created: e.created,

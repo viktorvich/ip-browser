@@ -27,7 +27,9 @@ echo 'de914ad93a979289e03609cff3c1a55845927187417cb295f732d4ea4519ec5d  go.sum' 
 # records it as a versioned dependency with its content hash. Its version names its content: the first 12 hex
 # digits of the sha256 over its source files.
 KITHASH=$(cd "$ROOT/Kit" && for f in *.go; do if [ "${f%_test.go}" = "$f" ]; then shasum -a 256 "$f"; fi; done | shasum -a 256 | cut -c1-12)
-KIT=v0.0.0-00010101000000-$KITHASH
+# Packaging revision 1 omits ZIP folder entries so Go verifies the extracted tree.
+# Keep a distinct module version for caches containing the original archive.
+KIT=v0.0.0-00010101000001-$KITHASH
 cp go.sum checked.sum
 YAML=$(go list -m -f '{{.Version}}' go.yaml.in/yaml/v3)
 PROXY="$WORK/kitproxy/ipsurf.invalid/ipsurfkit/@v"
@@ -36,8 +38,8 @@ mkdir -p "$PROXY" "$TREE"
 printf 'module ipsurf.invalid/ipsurfkit\n\ngo 1.24\n\nrequire (\n\t%s %s\n\tgo.yaml.in/yaml/v3 %s\n)\n' "$module" "$version" "$YAML" > "$PROXY/$KIT.mod"
 cp "$PROXY/$KIT.mod" "$TREE/go.mod"
 for f in "$ROOT"/Kit/*.go; do case "$f" in *_test.go) ;; *) cp "$f" "$TREE/" ;; esac; done
-(cd "$WORK/kitzip" && TZ=UTC zip -X -q -r "$PROXY/$KIT.zip" "ipsurf.invalid/ipsurfkit@$KIT")
-printf '{"Version":"%s","Time":"0001-01-01T00:00:00Z"}\n' "$KIT" > "$PROXY/$KIT.info"
+(cd "$WORK/kitzip" && TZ=UTC zip -X -D -q -r "$PROXY/$KIT.zip" "ipsurf.invalid/ipsurfkit@$KIT")
+printf '{"Version":"%s","Time":"0001-01-01T00:00:01Z"}\n' "$KIT" > "$PROXY/$KIT.info"
 echo "$KIT" > "$PROXY/list"
 base_proxy=$(go env GOPROXY)
 export GOPROXY="file://$WORK/kitproxy,$base_proxy" GONOSUMDB=ipsurf.invalid

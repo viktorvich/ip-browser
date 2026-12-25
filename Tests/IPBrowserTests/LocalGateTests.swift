@@ -101,7 +101,7 @@ private final class FakeDoor {
 }
 
 /// A browser-side connection to the gate: everything it receives collects in a buffer.
-private final class Client {
+final class Client {
     private let connection: NWConnection
     private let queue = DispatchQueue(label: "test.client")
     private var buffer = Data()

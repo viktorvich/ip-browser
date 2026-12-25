@@ -444,7 +444,7 @@ final class TunnelController {
     /// phone's. A core that does not start is asked again, as any other.
     private func startDirect(gen: Int) {
         routeState = .starting
-        XrayEngine.start(links: []) { [weak self] result in
+        XrayEngine.start(links: [], direct: true) { [weak self] result in
             guard let self, gen == self.generation else { return }
             switch result {
             case .success(let running):

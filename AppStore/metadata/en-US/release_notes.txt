@@ -1,3 +1,1 @@
-We’ve strengthened the connection to your server. IPSurf checks the exit address of each connection and leaves out any route that would show websites a different IP.
-
-You can now switch servers without losing your tabs or sign-ins. This update also adds subscription imports and improves connectivity on IPv6 networks.
+If a profile loses its saved server, sites stay blocked until you choose a server. Direct remains available in its own profile.

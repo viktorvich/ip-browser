@@ -1,5 +1,9 @@
 # IPSurf for iPhone
 
+## 1.0.6 · build 59
+
+- If a profile loses its saved server, sites stay blocked until you choose a server. Direct remains available in its own profile.
+
 ## 1.0.5 · build 58
 
 - Server profiles check each connection against the accepted exit. An unrelated endpoint in a key can be left out without losing the verified paths to the selected server.

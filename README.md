@@ -8,7 +8,7 @@ A WebKit browser for iPhone. Keep a consistent address for work sites across Wi-
 
 [Get IPSurf on the App Store](https://apps.apple.com/app/id6837805166) · iOS 18.4+ · [Changelog](CHANGELOG.md)
 
-This repository contains **1.0.5 (58)**. The App Store version depends on Apple’s review status.
+This repository contains **1.0.6 (59)**. The App Store version depends on Apple’s review status.
 
 ## Quick start
 
@@ -49,7 +49,7 @@ You can also use your VPS console. The command below downloads the installer bun
 curl --proto '=https' -fsSLo ipb.sh https://raw.githubusercontent.com/viktorvich/ip-browser/installer-522a9064d822/Server/install.sh && echo "522a9064d822e2c653435331e0258f2c64e4531cbb874d3b3b6c18a437f69a8e  ipb.sh" | sha256sum -c - && $(command -v sudo) bash ipb.sh install
 ```
 
-To check the script in the current `main` checkout, run this from `Server/`. For the release archive, use the [1.0.5 checksum](https://github.com/viktorvich/ip-browser/blob/v1.0.5/README.md#your-server).
+To verify the installer included in this 1.0.6 archive, run this from `Server/`.
 
 ```sh
 echo "c01f90542059f71e3064b0fa80dba978a08a0c6cc7f3bb1b7727fc0d6c22710a  install.sh" | sha256sum -c -

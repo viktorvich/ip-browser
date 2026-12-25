@@ -253,6 +253,7 @@
 
 "profiles.copy.name" = "%@ — copy";
 
+"profiles.chooseServer" = "This profile has no usable server. Choose a server to open sites.";
 "profiles.missing" = "This profile has been removed.";
 
 "protection.failed" = "Browser protection could not start. Pages are blocked. Restart the app.";
